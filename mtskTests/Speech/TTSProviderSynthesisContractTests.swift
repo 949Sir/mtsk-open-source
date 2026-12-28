@@ -315,6 +315,8 @@ struct TTSProviderSynthesisContractTests {
         stub.respond(status: 401, data: Data("bad key".utf8))
         await expectServiceError(.unauthorized("bad key")) { try await provider.synthesize(request) }
         stub.respond(status: 401, data: Data())
+        await expectServiceError(.unauthorized("")) { try await provider.synthesize(request) }
+        stub.respond(status: 401, data: undecodableBody)
         await expectServiceError(.unauthorized("API Key 无效")) { try await provider.synthesize(request) }
         stub.respond(status: 402, data: Data("payment".utf8))
         await expectServiceError(.serverError(statusCode: 402, message: "payment")) { try await provider.synthesize(request) }
@@ -323,8 +325,12 @@ struct TTSProviderSynthesisContractTests {
         stub.respond(status: 429, data: Data("slow down".utf8))
         await expectServiceError(.rateLimited("slow down")) { try await provider.synthesize(request) }
         stub.respond(status: 429, data: Data())
+        await expectServiceError(.rateLimited("")) { try await provider.synthesize(request) }
+        stub.respond(status: 429, data: undecodableBody)
         await expectServiceError(.rateLimited("请求频率过高")) { try await provider.synthesize(request) }
         stub.respond(status: 500, data: Data())
+        await expectServiceError(.serverError(statusCode: 500, message: "")) { try await provider.synthesize(request) }
+        stub.respond(status: 500, data: undecodableBody)
         await expectServiceError(.serverError(statusCode: 500, message: "HTTP 状态码 500")) { try await provider.synthesize(request) }
         stub.respond(status: 200, data: Data())
         await expectServiceError(.emptyAudioData) { try await provider.synthesize(request) }
@@ -344,12 +350,18 @@ struct TTSProviderSynthesisContractTests {
         stub.respond(status: 401, data: Data("bad key".utf8))
         await expectServiceError(.unauthorized("bad key")) { try await provider.synthesize(request) }
         stub.respond(status: 401, data: Data())
+        await expectServiceError(.unauthorized("")) { try await provider.synthesize(request) }
+        stub.respond(status: 401, data: undecodableBody)
         await expectServiceError(.unauthorized("API Key 鉴权失败")) { try await provider.synthesize(request) }
         stub.respond(status: 402, data: Data("payment".utf8))
         await expectServiceError(.serverError(statusCode: 402, message: "payment")) { try await provider.synthesize(request) }
         stub.respond(status: 403, data: Data())
+        await expectServiceError(.serverError(statusCode: 403, message: "")) { try await provider.synthesize(request) }
+        stub.respond(status: 403, data: undecodableBody)
         await expectServiceError(.serverError(statusCode: 403, message: "HTTP 状态码 403")) { try await provider.synthesize(request) }
         stub.respond(status: 429, data: Data())
+        await expectServiceError(.rateLimited("")) { try await provider.synthesize(request) }
+        stub.respond(status: 429, data: undecodableBody)
         await expectServiceError(.rateLimited("请求超限，触发频率限制(429)")) { try await provider.synthesize(request) }
         stub.respond(status: 500, data: Data("boom".utf8))
         await expectServiceError(.serverError(statusCode: 500, message: "boom")) { try await provider.synthesize(request) }
@@ -376,11 +388,17 @@ struct TTSProviderSynthesisContractTests {
 
         stub.respond(status: 401, data: Data("denied".utf8))
         await expectServiceError(.unauthorized("denied")) { try await provider.synthesize(request) }
-        stub.respond(status: 403, data: Data())
+        stub.respond(status: 401, data: Data())
+        await expectServiceError(.unauthorized("")) { try await provider.synthesize(request) }
+        stub.respond(status: 403, data: undecodableBody)
         await expectServiceError(.unauthorized("火山引擎鉴权失败")) { try await provider.synthesize(request) }
         stub.respond(status: 402, data: Data())
+        await expectServiceError(.serverError(statusCode: 402, message: "")) { try await provider.synthesize(request) }
+        stub.respond(status: 402, data: undecodableBody)
         await expectServiceError(.serverError(statusCode: 402, message: "HTTP 402")) { try await provider.synthesize(request) }
         stub.respond(status: 429, data: Data())
+        await expectServiceError(.rateLimited("")) { try await provider.synthesize(request) }
+        stub.respond(status: 429, data: undecodableBody)
         await expectServiceError(.rateLimited("火山引擎请求频率超限(429)")) { try await provider.synthesize(request) }
         stub.respond(status: 500, data: Data("boom".utf8))
         await expectServiceError(.serverError(statusCode: 500, message: "boom")) { try await provider.synthesize(request) }
@@ -407,11 +425,17 @@ struct TTSProviderSynthesisContractTests {
 
         stub.respond(status: 401, data: Data("denied".utf8))
         await expectServiceError(.unauthorized("denied")) { try await provider.synthesize(request) }
-        stub.respond(status: 403, data: Data())
+        stub.respond(status: 401, data: Data())
+        await expectServiceError(.unauthorized("")) { try await provider.synthesize(request) }
+        stub.respond(status: 403, data: undecodableBody)
         await expectServiceError(.unauthorized("MiniMax API Key 鉴权失败")) { try await provider.synthesize(request) }
         stub.respond(status: 402, data: Data())
+        await expectServiceError(.serverError(statusCode: 402, message: "")) { try await provider.synthesize(request) }
+        stub.respond(status: 402, data: undecodableBody)
         await expectServiceError(.serverError(statusCode: 402, message: "HTTP 402")) { try await provider.synthesize(request) }
         stub.respond(status: 429, data: Data())
+        await expectServiceError(.rateLimited("")) { try await provider.synthesize(request) }
+        stub.respond(status: 429, data: undecodableBody)
         await expectServiceError(.rateLimited("MiniMax 请求频率超限(429)")) { try await provider.synthesize(request) }
         stub.respond(status: 500, data: Data("boom".utf8))
         await expectServiceError(.serverError(statusCode: 500, message: "boom")) { try await provider.synthesize(request) }
@@ -438,15 +462,21 @@ struct TTSProviderSynthesisContractTests {
 
         stub.respond(status: 401, data: Data("denied".utf8))
         await expectServiceError(.unauthorized("denied")) { try await provider.synthesize(request) }
-        stub.respond(status: 403, data: Data())
+        stub.respond(status: 401, data: Data())
+        await expectServiceError(.unauthorized("")) { try await provider.synthesize(request) }
+        stub.respond(status: 403, data: undecodableBody)
         await expectServiceError(.unauthorized("API Key 鉴权未通过")) { try await provider.synthesize(request) }
         stub.respond(status: 402, data: Data("ignored".utf8))
         await expectServiceError(
             .unauthorized("小米 MiMo 账户余额不足或额度已用尽 (402)，请在设置中配置自定义 Key")
         ) { try await provider.synthesize(request) }
         stub.respond(status: 429, data: Data())
+        await expectServiceError(.rateLimited("")) { try await provider.synthesize(request) }
+        stub.respond(status: 429, data: undecodableBody)
         await expectServiceError(.rateLimited("请求频率超限")) { try await provider.synthesize(request) }
         stub.respond(status: 500, data: Data())
+        await expectServiceError(.serverError(statusCode: 500, message: "")) { try await provider.synthesize(request) }
+        stub.respond(status: 500, data: undecodableBody)
         await expectServiceError(.serverError(statusCode: 500, message: "HTTP 500")) { try await provider.synthesize(request) }
         stub.respond(status: 200, data: Data("not json".utf8))
         await expectServiceError(.emptyAudioData) { try await provider.synthesize(request) }
@@ -483,6 +513,13 @@ struct TTSProviderSynthesisContractTests {
             #expect(artifact.audioData == audio)
             #expect(artifact.format == .mp3)
         }
+
+        // 非音频、非 JSON 的文本正文：现有实现不按 HTTP 状态拦截，按原始字节返回。
+        let textBody = Data("upstream text".utf8)
+        stub.respond(status: 500, data: textBody, headers: ["Content-Type": "text/plain"])
+        let rawText = try audioArtifact(from: try await provider.synthesize(request))
+        #expect(rawText.audioData == textBody)
+        #expect(rawText.format == .mp3)
 
         // JSON 业务码：字符串与数字分别识别。
         stub.respond(
@@ -537,11 +574,41 @@ struct TTSProviderSynthesisContractTests {
         #expect(decoded.audioData == encodedAudio)
         #expect(decoded.format == .mp3)
 
+        // 成功业务码但音频不是有效 base64：保留现有兜底顺序。
+        stub.respond(
+            status: 200,
+            data: Data(#"{"code":"0","data":"!!!"}"#.utf8),
+            headers: ["Content-Type": "application/json"]
+        )
+        await expectServiceError(.serverError(statusCode: 0, message: "讯飞接口返回异常")) {
+            try await provider.synthesize(request)
+        }
+
         stub.respond(status: 200, data: Data(), headers: ["Content-Type": "application/json"])
         await expectServiceError(.emptyAudioData) { try await provider.synthesize(request) }
     }
 
-    // MARK: - H03 底层网络错误传播
+    // MARK: - H03 共享发送入口
+
+    @Test
+    func transportRejectsNonHTTPResponse() {
+        let url = URL(string: "https://stub.example/tts")!
+        let plainResponse = URLResponse(
+            url: url,
+            mimeType: "audio/mpeg",
+            expectedContentLength: 4,
+            textEncodingName: nil
+        )
+        do {
+            _ = try TTSHTTPTransport.validated(data: Data([0x01, 0x02, 0x03, 0x04]), response: plainResponse)
+            Issue.record("非 HTTP 响应应抛出 networkFailure")
+        } catch let error as TTSServiceError {
+            #expect(error == .networkFailure("无效的 HTTP 响应"))
+            #expect(error.errorDescription == "TTS 网络请求失败: 无效的 HTTP 响应")
+        } catch {
+            Issue.record("应抛出 TTSServiceError，实际 \(error)")
+        }
+    }
 
     @Test
     func underlyingNetworkErrorsPropagateUnchanged() async throws {
@@ -591,6 +658,9 @@ struct TTSProviderSynthesisContractTests {
         }
     }
 }
+
+/// 无法按 UTF-8 解码的错误正文，用于冻结各家的兜底文案。
+private let undecodableBody = Data([0xFF, 0xFE])
 
 private enum ContractTestError: Error {
     case unexpectedOutput
