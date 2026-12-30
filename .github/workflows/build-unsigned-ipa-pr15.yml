@@ -1,0 +1,64 @@
+name: Build unsigned IPA (PR-15 temp)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Checkout PR-15 head
+        uses: actions/checkout@v6
+        with:
+          ref: e93a5b9aa66d6d80236dd71bca7d0ecf0b388f4e
+          persist-credentials: false
+
+      - name: Show environment
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          git log --oneline -1
+          git status --short
+
+      - name: Resolve Swift packages
+        run: |
+          mkdir -p build
+          xcodebuild -resolvePackageDependencies \
+            -project mtsk.xcodeproj \
+            -scheme mtsk-SelfSigned 2>&1 | tee build/packages.log | tail -40
+
+      - name: Archive unsigned app
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project mtsk.xcodeproj \
+            -scheme mtsk-SelfSigned \
+            -configuration SelfSigned \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/mtsk.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO 2>&1 | tee build/archive.log | tail -80
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          mkdir -p build/Payload
+          ditto build/mtsk.xcarchive/Products/Applications/mtsk.app build/Payload/mtsk.app
+          # 未签名包：Sideloadly / AltStore 等会用 Apple ID 重新签名并嵌入描述文件
+          rm -rf build/Payload/mtsk.app/_CodeSignature
+          cd build
+          zip -qry mtsk-pr15-e93a5b9-unsigned.ipa Payload
+          unzip -tq mtsk-pr15-e93a5b9-unsigned.ipa
+          echo "IPA size: $(( $(stat -f%z mtsk-pr15-e93a5b9-unsigned.ipa) / 1024 / 1024 )) MB"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v6
+        with:
+          name: mtsk-pr15-e93a5b9-unsigned-ipa
+          path: build/mtsk-pr15-e93a5b9-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
