@@ -105,32 +105,31 @@ struct TTSProfileStoreBindingTests {
             officialServiceConfiguredProvider: { false },
             profilesProvider: { [TTSProviderProfile.defaultSystem] },
             secureStore: credentials,
-            consentStore: consentStore
+            consentStore: consentStore,
+            activeProfileProvider: { .defaultSystem },
+            enablePrefetchProvider: { false },
+            selectGlobalProfileHandler: { _ in },
+            userDefaults: temp.defaults
         )
         return (session, cache)
     }
 
     @Test func boundRealSessionAppliesStartupMigratedRateOnlyWhenCurrentRateIsNormal() throws {
-        let defaults = UserDefaults.standard
         let rateKey = TTSRefactorFixtures.playbackRateDefaultsKey
-        let previousRateObject = defaults.object(forKey: rateKey)
-        defer {
-            if let previousRateObject {
-                defaults.set(previousRateObject, forKey: rateKey)
-            } else {
-                defaults.removeObject(forKey: rateKey)
-            }
-        }
+        let standardBefore = UserDefaults.standard.object(forKey: rateKey) as? NSNumber
         let expected = Float(ListeningSpeed.nearestPreset(to: 0.60 / 0.45))
 
-        // 默认倍速 1.0 启动：绑定后采用迁移倍速。
-        defaults.set(Float(1.0), forKey: rateKey)
+        // 默认倍速 1.0 启动：先创建会话（读到 1.0），再创建配置存储并绑定后采用迁移倍速（不触碰宿主 standard）。
         let temp1 = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "tts-pr27-startup-normal"))
         defer { temp1.cleanup() }
+        temp1.defaults.set(Float(1.0), forKey: rateKey)
         let credentials1 = TTSRefactorFixtures.InMemoryCredentialStore()
         let consent1 = CloudTTSConsentStore(defaults: temp1.defaults)
         temp1.defaults.set(true, forKey: "com.mtsk.tts.system_voice_migrated.v1")
         temp1.defaults.set(0.60, forKey: "tr_speechRate")
+        let (session1, cache1) = try makeSession(temp: temp1, credentials: credentials1, consentStore: consent1)
+        defer { session1.stop(); cache1.cleanup() }
+        #expect(session1.playbackRate == 1.0)
         let store1 = TTSProfileStore(
             defaults: temp1.defaults,
             premiumGateProvider: { nil },
@@ -138,20 +137,20 @@ struct TTSProfileStoreBindingTests {
             consentStore: consent1,
             officialServiceConfiguredProvider: { false }
         )
-        let (session1, cache1) = try makeSession(temp: temp1, credentials: credentials1, consentStore: consent1)
-        defer { session1.stop(); cache1.cleanup() }
-        #expect(session1.playbackRate == 1.0)
         store1.bindSessionSync { [weak session1] snapshot in session1?.applyProfileSnapshot(snapshot) }
         #expect(session1.playbackRate == expected)
 
         // 非默认倍速 1.75 启动：迁移倍速不覆盖已有选择。
-        defaults.set(Float(1.75), forKey: rateKey)
         let temp2 = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "tts-pr27-startup-nondefault"))
         defer { temp2.cleanup() }
+        temp2.defaults.set(Float(1.75), forKey: rateKey)
         let credentials2 = TTSRefactorFixtures.InMemoryCredentialStore()
         let consent2 = CloudTTSConsentStore(defaults: temp2.defaults)
         temp2.defaults.set(true, forKey: "com.mtsk.tts.system_voice_migrated.v1")
         temp2.defaults.set(0.60, forKey: "tr_speechRate")
+        let (session2, cache2) = try makeSession(temp: temp2, credentials: credentials2, consentStore: consent2)
+        defer { session2.stop(); cache2.cleanup() }
+        #expect(session2.playbackRate == 1.75)
         let store2 = TTSProfileStore(
             defaults: temp2.defaults,
             premiumGateProvider: { nil },
@@ -159,27 +158,17 @@ struct TTSProfileStoreBindingTests {
             consentStore: consent2,
             officialServiceConfiguredProvider: { false }
         )
-        let (session2, cache2) = try makeSession(temp: temp2, credentials: credentials2, consentStore: consent2)
-        defer { session2.stop(); cache2.cleanup() }
-        #expect(session2.playbackRate == 1.75)
         store2.bindSessionSync { [weak session2] snapshot in session2?.applyProfileSnapshot(snapshot) }
         #expect(session2.playbackRate == 1.75)
+        #expect((UserDefaults.standard.object(forKey: rateKey) as? NSNumber) == standardBefore)
     }
 
     @Test func boundRealSessionRestoreOverridesRateOnceAndDoesNotReapply() throws {
-        let defaults = UserDefaults.standard
         let rateKey = TTSRefactorFixtures.playbackRateDefaultsKey
-        let previousRateObject = defaults.object(forKey: rateKey)
-        defer {
-            if let previousRateObject {
-                defaults.set(previousRateObject, forKey: rateKey)
-            } else {
-                defaults.removeObject(forKey: rateKey)
-            }
-        }
-        defaults.set(Float(1.5), forKey: rateKey)
+        let standardBefore = UserDefaults.standard.object(forKey: rateKey) as? NSNumber
         let temp = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "tts-pr27-restore"))
         defer { temp.cleanup() }
+        temp.defaults.set(Float(1.5), forKey: rateKey)
         let credentials = TTSRefactorFixtures.InMemoryCredentialStore()
         let consent = CloudTTSConsentStore(defaults: temp.defaults)
         temp.defaults.set(true, forKey: "com.mtsk.tts.system_voice_migrated.v1")
@@ -206,5 +195,6 @@ struct TTSProfileStoreBindingTests {
         let system = try #require(store.profiles.first { $0.kind == .system })
         store.selectProfile(system)
         #expect(session.playbackRate == 1.0)
+        #expect((UserDefaults.standard.object(forKey: rateKey) as? NSNumber) == standardBefore)
     }
 }
