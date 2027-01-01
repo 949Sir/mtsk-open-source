@@ -180,12 +180,15 @@ struct LegacySpeechBackupRestoreTests {
 
         let backup: [BackupSettingRecord] = [
             .init(key: "tr_speechRate", kind: .double, value: "0.60"),
-            .init(key: "com.mtsk.readaloud.playback_rate", kind: .double, value: "1.5"),
+            .init(key: "tr_speechPitch", kind: .double, value: "1.5"),
+            .init(key: "com.mtsk.readaloud.playback_rate", kind: .double, value: "1.0"),
             .init(key: "com.mtsk.tts.enable_prefetch.v1", kind: .bool, value: "false"),
             .init(key: "com.mtsk.tts.max_cache_size.v1", kind: .int, value: String(256 * 1024 * 1024))
         ]
         try MeViewModel.applyBackupSettings(backup, userDefaults: defaults, speechProfileStore: store)
-        #expect(defaults.float(forKey: "com.mtsk.readaloud.playback_rate") == 1.5)
+        // 新旧倍速并存时，即使显式新版为 1.0× 也不被旧 tr_speechRate 覆盖，且其他旧键（如 tr_speechPitch）仍正常恢复。
+        #expect(defaults.float(forKey: "com.mtsk.readaloud.playback_rate") == 1.0)
+        #expect(store.profiles.first(where: { $0.kind == .system })?.synthesisOptions.pitch == 1.5)
         #expect(store.enablePrefetch == false)
         #expect(store.maxCacheSizeBytes == 256 * 1024 * 1024)
     }

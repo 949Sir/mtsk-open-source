@@ -119,14 +119,14 @@ struct TTSProfileStoreBindingTests {
         let standardBefore = UserDefaults.standard.object(forKey: rateKey) as? NSNumber
         let expected = Float(ListeningSpeed.nearestPreset(to: 0.60 / 0.45))
 
-        // 默认倍速 1.0 启动：先创建会话（读到 1.0），再创建配置存储并绑定后采用迁移倍速（不触碰宿主 standard）。
-        let temp1 = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "tts-pr27-startup-normal"))
+        // 1) 纯旧键冷启动（不写新版 rateKey）：会话缺键读到默认 1.0，建 store 后迁移旧 tr_speechRate 并经绑定推进至约 1.25×。
+        let temp1 = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "tts-pr27-startup-legacy-only"))
         defer { temp1.cleanup() }
-        temp1.defaults.set(Float(1.0), forKey: rateKey)
         let credentials1 = TTSRefactorFixtures.InMemoryCredentialStore()
         let consent1 = CloudTTSConsentStore(defaults: temp1.defaults)
         temp1.defaults.set(true, forKey: "com.mtsk.tts.system_voice_migrated.v1")
         temp1.defaults.set(0.60, forKey: "tr_speechRate")
+        #expect(temp1.defaults.object(forKey: rateKey) == nil)
         let (session1, cache1) = try makeSession(temp: temp1, credentials: credentials1, consentStore: consent1)
         defer { session1.stop(); cache1.cleanup() }
         #expect(session1.playbackRate == 1.0)
@@ -139,8 +139,35 @@ struct TTSProfileStoreBindingTests {
         )
         store1.bindSessionSync { [weak session1] snapshot in session1?.applyProfileSnapshot(snapshot) }
         #expect(session1.playbackRate == expected)
+        #expect(temp1.defaults.float(forKey: rateKey) == expected)
 
-        // 非默认倍速 1.75 启动：迁移倍速不覆盖已有选择。
+        // 2) 显式新版 1.0× 与旧键共存冷启动：新版键优先，不生成迁移倍速，绑定后保持 1.0×。
+        let tempExplicitNormal = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "tts-pr27-startup-explicit-normal"))
+        defer { tempExplicitNormal.cleanup() }
+        tempExplicitNormal.defaults.set(Float(1.0), forKey: rateKey)
+        let credentialsExplicit = TTSRefactorFixtures.InMemoryCredentialStore()
+        let consentExplicit = CloudTTSConsentStore(defaults: tempExplicitNormal.defaults)
+        tempExplicitNormal.defaults.set(true, forKey: "com.mtsk.tts.system_voice_migrated.v1")
+        tempExplicitNormal.defaults.set(0.60, forKey: "tr_speechRate")
+        let (sessionExplicit, cacheExplicit) = try makeSession(
+            temp: tempExplicitNormal,
+            credentials: credentialsExplicit,
+            consentStore: consentExplicit
+        )
+        defer { sessionExplicit.stop(); cacheExplicit.cleanup() }
+        #expect(sessionExplicit.playbackRate == 1.0)
+        let storeExplicit = TTSProfileStore(
+            defaults: tempExplicitNormal.defaults,
+            premiumGateProvider: { nil },
+            secureStore: credentialsExplicit,
+            consentStore: consentExplicit,
+            officialServiceConfiguredProvider: { false }
+        )
+        storeExplicit.bindSessionSync { [weak sessionExplicit] snapshot in sessionExplicit?.applyProfileSnapshot(snapshot) }
+        #expect(sessionExplicit.playbackRate == 1.0)
+        #expect(tempExplicitNormal.defaults.float(forKey: rateKey) == 1.0)
+
+        // 3) 显式新版 1.75× 与旧键共存冷启动：新版键优先，绑定后保持 1.75×。
         let temp2 = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "tts-pr27-startup-nondefault"))
         defer { temp2.cleanup() }
         temp2.defaults.set(Float(1.75), forKey: rateKey)
@@ -160,6 +187,27 @@ struct TTSProfileStoreBindingTests {
         )
         store2.bindSessionSync { [weak session2] snapshot in session2?.applyProfileSnapshot(snapshot) }
         #expect(session2.playbackRate == 1.75)
+        #expect(temp2.defaults.float(forKey: rateKey) == 1.75)
+
+        // 4) 会话层非默认倍速守卫：即使冷启动 store 携带待交付迁移倍速，绑定前会话已切为 1.75× 时也不覆盖。
+        let temp3 = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "tts-pr27-startup-session-guard"))
+        defer { temp3.cleanup() }
+        let credentials3 = TTSRefactorFixtures.InMemoryCredentialStore()
+        let consent3 = CloudTTSConsentStore(defaults: temp3.defaults)
+        temp3.defaults.set(true, forKey: "com.mtsk.tts.system_voice_migrated.v1")
+        temp3.defaults.set(0.60, forKey: "tr_speechRate")
+        let (session3, cache3) = try makeSession(temp: temp3, credentials: credentials3, consentStore: consent3)
+        defer { session3.stop(); cache3.cleanup() }
+        let store3 = TTSProfileStore(
+            defaults: temp3.defaults,
+            premiumGateProvider: { nil },
+            secureStore: credentials3,
+            consentStore: consent3,
+            officialServiceConfiguredProvider: { false }
+        )
+        session3.setPlaybackRate(1.75)
+        store3.bindSessionSync { [weak session3] snapshot in session3?.applyProfileSnapshot(snapshot) }
+        #expect(session3.playbackRate == 1.75)
         #expect((UserDefaults.standard.object(forKey: rateKey) as? NSNumber) == standardBefore)
     }
 
