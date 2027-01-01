@@ -1453,12 +1453,18 @@ final class RecommendationDataLayerTests: XCTestCase {
             let (vm, root, suite) = try makeViewModel(textAlias: textAlias, audioAlias: audioAlias, runner: runner)
             defer {
                 vm.pageDidDisappear()
+                Task { await runner.releaseGate() }
                 try? FileManager.default.removeItem(at: root)
                 UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             }
 
             vm.refresh()
-            await runner.waitUntilCounts(text: 3, audio: 3)
+            let reached = await runner.waitUntilCounts(text: 3, audio: 3)
+            guard reached else {
+                XCTFail("场景 1 等待 3 路主召回到达门控超时")
+                await runner.releaseGate()
+                return
+            }
             vm.mediaFilter = .audio
             XCTAssertTrue(vm.isWorking, "切筛选不得抢占正在运行的主管线")
 
@@ -1491,12 +1497,18 @@ final class RecommendationDataLayerTests: XCTestCase {
             let (vm, root, suite) = try makeViewModel(textAlias: textAlias, audioAlias: audioAlias, runner: runner)
             defer {
                 vm.pageDidDisappear()
+                Task { await runner.releaseGate() }
                 try? FileManager.default.removeItem(at: root)
                 UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             }
 
             vm.refresh()
-            await runner.waitUntilCounts(text: 3, audio: 3)
+            let reached = await runner.waitUntilCounts(text: 3, audio: 3)
+            guard reached else {
+                XCTFail("场景 2 等待 3 路主召回到达门控超时")
+                await runner.releaseGate()
+                return
+            }
             vm.mediaFilter = .audio
             await runner.releaseGate()
 
@@ -1522,12 +1534,18 @@ final class RecommendationDataLayerTests: XCTestCase {
             let (vm, root, suite) = try makeViewModel(textAlias: textAlias, audioAlias: audioAlias, runner: runner)
             defer {
                 vm.pageDidDisappear()
+                Task { await runner.releaseGate() }
                 try? FileManager.default.removeItem(at: root)
                 UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             }
 
             vm.refresh()
-            await runner.waitUntilCounts(text: 3, audio: 3)
+            let reached = await runner.waitUntilCounts(text: 3, audio: 3)
+            guard reached else {
+                XCTFail("场景 3 等待 3 路主召回到达门控超时")
+                await runner.releaseGate()
+                return
+            }
             vm.mediaFilter = .audio
             vm.pageDidDisappear()
             await runner.setAudioItems(makeItems(sourceID: audioAlias, sourceType: "audio", prefix: "听书C", count: 15))
@@ -1553,18 +1571,26 @@ final class RecommendationDataLayerTests: XCTestCase {
             let (vm, root, suite) = try makeViewModel(textAlias: textAlias, audioAlias: audioAlias, runner: runner)
             defer {
                 vm.pageDidDisappear()
+                Task { await runner.releaseGate() }
                 try? FileManager.default.removeItem(at: root)
                 UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             }
 
             vm.refresh()
             let reachedFirst = await runner.waitUntilCounts(text: 3, audio: 3)
-            XCTAssertTrue(reachedFirst)
+            guard reachedFirst else {
+                XCTFail("场景 4 等待首轮 3 路主召回到达门控超时")
+                await runner.releaseGate()
+                return
+            }
             vm.mediaFilter = .audio
             vm.refresh()
             await runner.releaseGate()
             let reachedSecond = await runner.waitUntilCounts(text: 6, audio: 6)
-            XCTAssertTrue(reachedSecond)
+            guard reachedSecond else {
+                XCTFail("场景 4 等待次轮 3 路主召回完成超时")
+                return
+            }
 
             let settled = await waitUntil { !vm.isWorking }
             XCTAssertTrue(settled)
@@ -1736,7 +1762,6 @@ private actor GatedSearchRecommendationRunner: SourceActionRunning {
         audioItems = items
     }
 
-    @discardableResult
     func waitUntilCounts(text: Int, audio: Int, timeoutMs: Int = 5_000) async -> Bool {
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         while Date() < deadline {
