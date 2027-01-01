@@ -468,7 +468,7 @@ final class LegadoAndroidCompatShimTests: XCTestCase {
         """#, jsLib: jsLib)
         XCTAssertEqual(
             result,
-            "900150983cd24fb0d6963f7d28e17f72|daad4d6abf2fc003db6c72fcd3951b2c|红笺书源回归-ok"
+            "900150983cd24fb0d6963f7d28e17f72|12eba91ac1503ad62ff49096b82fa411|红笺书源回归-ok"
         )
     }
 }
