@@ -1558,11 +1558,13 @@ final class RecommendationDataLayerTests: XCTestCase {
             }
 
             vm.refresh()
-            await runner.waitUntilCounts(text: 3, audio: 3)
+            let reachedFirst = await runner.waitUntilCounts(text: 3, audio: 3)
+            XCTAssertTrue(reachedFirst)
             vm.mediaFilter = .audio
             vm.refresh()
             await runner.releaseGate()
-            await runner.waitUntilCounts(text: 6, audio: 6)
+            let reachedSecond = await runner.waitUntilCounts(text: 6, audio: 6)
+            XCTAssertTrue(reachedSecond)
 
             let settled = await waitUntil { !vm.isWorking }
             XCTAssertTrue(settled)
@@ -1723,7 +1725,6 @@ private actor GatedSearchRecommendationRunner: SourceActionRunning {
     private var gateContinuations: [CheckedContinuation<Void, Never>] = []
     private var callsByAlias: [String: Int] = [:]
     private var completedAudioCalls = 0
-    private var countWaiters: [(text: Int, audio: Int, continuation: CheckedContinuation<Void, Never>)] = []
 
     init(gatedAlias: String, textItems: [SearchBookItem], audioItems: [SearchBookItem]) {
         self.gatedAlias = gatedAlias
@@ -1735,24 +1736,16 @@ private actor GatedSearchRecommendationRunner: SourceActionRunning {
         audioItems = items
     }
 
-    func waitUntilCounts(text: Int, audio: Int) async {
-        if (callsByAlias[gatedAlias] ?? 0) >= text, completedAudioCalls >= audio { return }
-        await withCheckedContinuation { continuation in
-            countWaiters.append((text: text, audio: audio, continuation: continuation))
-        }
-    }
-
-    private func notifyCountWaiters() {
-        let textCount = callsByAlias[gatedAlias] ?? 0
-        var remaining: [(text: Int, audio: Int, continuation: CheckedContinuation<Void, Never>)] = []
-        for waiter in countWaiters {
-            if textCount >= waiter.text && completedAudioCalls >= waiter.audio {
-                waiter.continuation.resume()
-            } else {
-                remaining.append(waiter)
+    @discardableResult
+    func waitUntilCounts(text: Int, audio: Int, timeoutMs: Int = 5_000) async -> Bool {
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        while Date() < deadline {
+            if (callsByAlias[gatedAlias] ?? 0) >= text, completedAudioCalls >= audio {
+                return true
             }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        countWaiters = remaining
+        return (callsByAlias[gatedAlias] ?? 0) >= text && completedAudioCalls >= audio
     }
 
     func releaseGate() {
@@ -1769,7 +1762,6 @@ private actor GatedSearchRecommendationRunner: SourceActionRunning {
     func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
         callsByAlias[source.alias, default: 0] += 1
         if source.alias == gatedAlias, !gateReleased {
-            notifyCountWaiters()
             await withCheckedContinuation { continuation in
                 if gateReleased {
                     continuation.resume()
@@ -1782,7 +1774,6 @@ private actor GatedSearchRecommendationRunner: SourceActionRunning {
         let items = isAudio ? audioItems : textItems
         if isAudio {
             completedAudioCalls += 1
-            notifyCountWaiters()
         }
         let report = SourceRunReport(
             sourceID: source.alias,
