@@ -102,9 +102,13 @@ final class RecommendationFeedViewModel: ObservableObject {
                 pendingPostPipelineDeficitCheck = (targetMedia != .all || targetChannel != .all)
                     ? .filter(media: targetMedia, channel: targetChannel)
                     : nil
-            }
-            publishFeed { [weak self] in
-                self?.triggerFilterDeficitRefillIfNeeded(media: targetMedia, channel: targetChannel)
+                publishFeed()
+            } else {
+                let actionGeneration = filterActionGeneration
+                publishFeed { [weak self] in
+                    guard let self, self.filterActionGeneration == actionGeneration else { return }
+                    self.triggerFilterDeficitRefillIfNeeded(media: targetMedia, channel: targetChannel)
+                }
             }
         }
     }
@@ -119,9 +123,13 @@ final class RecommendationFeedViewModel: ObservableObject {
                 pendingPostPipelineDeficitCheck = (targetMedia != .all || targetChannel != .all)
                     ? .filter(media: targetMedia, channel: targetChannel)
                     : nil
-            }
-            publishFeed { [weak self] in
-                self?.triggerFilterDeficitRefillIfNeeded(media: targetMedia, channel: targetChannel)
+                publishFeed()
+            } else {
+                let actionGeneration = filterActionGeneration
+                publishFeed { [weak self] in
+                    guard let self, self.filterActionGeneration == actionGeneration else { return }
+                    self.triggerFilterDeficitRefillIfNeeded(media: targetMedia, channel: targetChannel)
+                }
             }
         }
     }
@@ -134,10 +142,16 @@ final class RecommendationFeedViewModel: ObservableObject {
             paging.reset()
             let preset = explorationPreset
             if isWorking, activeTargetedRefillScopeKey == nil {
-                pendingPostPipelineDeficitCheck = .preset(preset)
-            }
-            publishFeed { [weak self] in
-                self?.triggerPresetDeficitRefillIfNeeded(preset: preset)
+                if mediaFilter == .all || mediaFilter == .text, channelFilter == .all {
+                    pendingPostPipelineDeficitCheck = .preset(preset)
+                }
+                publishFeed()
+            } else {
+                let actionGeneration = filterActionGeneration
+                publishFeed { [weak self] in
+                    guard let self, self.filterActionGeneration == actionGeneration else { return }
+                    self.triggerPresetDeficitRefillIfNeeded(preset: preset)
+                }
             }
         }
     }
@@ -246,6 +260,8 @@ final class RecommendationFeedViewModel: ObservableObject {
         case preset(RecommendationExplorationPreset)
     }
     private var pendingPostPipelineDeficitCheck: PendingPostPipelineDeficitCheck?
+    /// 筛选/档位异步发布回调代次：离页、重载、清档或启动新补召回后自增，阻止旧代次迟到回调误触发补召回。
+    private var filterActionGeneration: Int = 0
     /// 快照期后台自动补刷抑制流式中间发布：等全路收齐一次性原子更新，不打断当前阅读视口。
     private var suppressesStreamingPublish = false
 
@@ -342,6 +358,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         flushPendingExposures()
         cancelMetadataEnrichments(flushSnapshot: true)
         pendingPostPipelineDeficitCheck = nil
+        filterActionGeneration &+= 1
         // 新鲜校验未完成就离页：取消校验，返回时重新校验，不在后台补刷。
         freshnessValidationTask?.cancel()
         freshnessValidationTask = nil
@@ -586,6 +603,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         sessionSeenKeys.removeAll()
         refilledScopesThisSession.removeAll()
         pendingPostPipelineDeficitCheck = nil
+        filterActionGeneration &+= 1
         exposedKeysThisSession = []
         rankingRanks = [:]
         pendingDetailSession = nil
@@ -805,8 +823,9 @@ final class RecommendationFeedViewModel: ObservableObject {
             guard !attemptedEnrichmentIDs.contains(item.id) else { continue }
             let token = UUID()
             let generation = enrichmentGeneration
-            let task = Task { [weak self] in
-                await self?.runMetadataEnrichment(
+            let task = Task<Void, Never> { [weak self] in
+                guard let self else { return }
+                await self.runMetadataEnrichment(
                     for: item,
                     token: token,
                     generation: generation,
@@ -1106,6 +1125,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         pipelineOrigin = .page
         activeTargetedRefillScopeKey = scopeKey
         pendingPostPipelineDeficitCheck = nil
+        filterActionGeneration &+= 1
         cancelMetadataEnrichments(flushSnapshot: false)
         pendingPublishTask?.cancel()
         pendingPublishTask = nil
@@ -1258,6 +1278,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         pipelineOrigin = origin
         activeTargetedRefillScopeKey = nil
         pendingPostPipelineDeficitCheck = nil
+        filterActionGeneration &+= 1
         // 换一批/刷新/授权变化都回到首屏分页；流式发布本身不重置已放行页数。
         paging.reset()
         flushPendingExposures()
@@ -1494,13 +1515,21 @@ final class RecommendationFeedViewModel: ObservableObject {
 
         // 若主管线运行期间用户切换了筛选或探索档位，先确保最终 feed 已按最新条件发布，
         // 释放本代次运行态后复判一次缺池（已充足不补；缺池恰好补一次；离页或新重载代次不触发）。
-        if pendingPostPipelineDeficitCheck != nil {
+        var pendingCheckToRun: PendingPostPipelineDeficitCheck?
+        while let currentPending = pendingPostPipelineDeficitCheck {
             await publishFeedAndWait()
             guard id == runID, !Task.isCancelled else { return }
+            guard let latestPending = pendingPostPipelineDeficitCheck else {
+                pendingCheckToRun = nil
+                break
+            }
+            pendingCheckToRun = latestPending
+            if latestPending == currentPending {
+                break
+            }
         }
-        let pendingCheck = pendingPostPipelineDeficitCheck
         pendingPostPipelineDeficitCheck = nil
-        if let pendingCheck, id == runID, !Task.isCancelled {
+        if let pendingCheck = pendingCheckToRun, id == runID, !Task.isCancelled {
             isWorking = false
             statusText = ""
             suppressesStreamingPublish = false

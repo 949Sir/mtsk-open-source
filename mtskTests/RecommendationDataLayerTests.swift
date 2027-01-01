@@ -1427,6 +1427,7 @@ final class RecommendationDataLayerTests: XCTestCase {
             return (vm, root, suite)
         }
 
+        @MainActor
         func waitUntil(timeoutMs: Int = 3_000, condition: @MainActor () -> Bool) async -> Bool {
             let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
             while Date() < deadline {
@@ -1982,119 +1983,6 @@ private actor GatedEnrichmentDetailRunner: SourceActionRunning {
             elapsedMs: 1
         )
         return (detail, report)
-    }
-
-    func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
-        throw ReaderError.storageFailure("unused")
-    }
-
-    func runChapterContent(source: NormalizedBookSource, inputURL: String, maxPageCount: Int, nextChapterURL: String?, chapterTitle: String?, book: [String: String]) async throws -> (ChapterContentModel, SourceRunReport) {
-        throw ReaderError.storageFailure("unused")
-    }
-
-    func runChapterReviews(source: NormalizedBookSource, chapterURL: String, title: String?, nextChapterURL: String?) async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
-        throw ReaderError.storageFailure("unused")
-    }
-}
-
-/// 可控门控搜索执行器：挂起指定源模拟延迟主召回，用于测试主管线运行中快速切筛选后的收尾复判。
-private actor GatedSearchRecommendationRunner: SourceActionRunning {
-    private let gatedAlias: String
-    private var textItems: [SearchBookItem]
-    private var audioItems: [SearchBookItem]
-    private var gateReleased = false
-    private var gateContinuations: [CheckedContinuation<Void, Never>] = []
-    private var callsByAlias: [String: Int] = [:]
-    private var completedAudioCalls = 0
-    private var countWaiters: [(text: Int, audio: Int, continuation: CheckedContinuation<Void, Never>)] = []
-
-    init(gatedAlias: String, textItems: [SearchBookItem], audioItems: [SearchBookItem]) {
-        self.gatedAlias = gatedAlias
-        self.textItems = textItems
-        self.audioItems = audioItems
-    }
-
-    func setAudioItems(_ items: [SearchBookItem]) {
-        audioItems = items
-    }
-
-    func waitUntilCounts(text: Int, audio: Int) async {
-        if (callsByAlias[gatedAlias] ?? 0) >= text, completedAudioCalls >= audio { return }
-        await withCheckedContinuation { continuation in
-            countWaiters.append((text: text, audio: audio, continuation: continuation))
-        }
-    }
-
-    private func notifyCountWaiters() {
-        let textCount = callsByAlias[gatedAlias] ?? 0
-        var remaining: [(text: Int, audio: Int, continuation: CheckedContinuation<Void, Never>)] = []
-        for waiter in countWaiters {
-            if textCount >= waiter.text && completedAudioCalls >= waiter.audio {
-                waiter.continuation.resume()
-            } else {
-                remaining.append(waiter)
-            }
-        }
-        countWaiters = remaining
-    }
-
-    func releaseGate() {
-        gateReleased = true
-        let continuations = gateContinuations
-        gateContinuations.removeAll()
-        continuations.forEach { $0.resume() }
-    }
-
-    func callCount(for alias: String) -> Int {
-        callsByAlias[alias] ?? 0
-    }
-
-    func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
-        callsByAlias[source.alias, default: 0] += 1
-        if source.alias == gatedAlias, !gateReleased {
-            notifyCountWaiters()
-            await withCheckedContinuation { continuation in
-                if gateReleased {
-                    continuation.resume()
-                } else {
-                    gateContinuations.append(continuation)
-                }
-            }
-        }
-        let isAudio = source.sourceType.lowercased() == "audio"
-        let items = isAudio ? audioItems : textItems
-        if isAudio {
-            completedAudioCalls += 1
-            notifyCountWaiters()
-        }
-        let report = SourceRunReport(
-            sourceID: source.alias,
-            sourceName: source.sourceName,
-            actionID: "searchBook",
-            success: true,
-            runtimeEngine: "mock",
-            requestURL: "https://\(source.alias).example/search?q=\(keyword)",
-            resolvedSourceAlias: source.alias,
-            message: nil,
-            elapsedMs: 1
-        )
-        return (items, report)
-    }
-
-    func runBookWorld(
-        source: NormalizedBookSource,
-        category: String,
-        filterKey: String?,
-        filterValue: String?,
-        extraFilters: [String: String],
-        actionOverride: NormalizedSourceAction?,
-        pageIndex: Int
-    ) async throws -> ([SearchBookItem], SourceRunReport) {
-        throw ReaderError.storageFailure("unused")
-    }
-
-    func runBookDetail(source: NormalizedBookSource, inputURL: String, book: [String: String]) async throws -> (BookDetailModel, SourceRunReport) {
-        throw ReaderError.storageFailure("unused")
     }
 
     func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
