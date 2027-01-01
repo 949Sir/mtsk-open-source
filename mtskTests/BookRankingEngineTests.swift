@@ -935,7 +935,7 @@ final class BookRankingEngineTests: XCTestCase {
         var profile = UserTasteProfile()
         profile.genreWeights = ["玄幻": 10.0]
         profile.standardGenreWeights = [StandardGenre.xuanhuan.rawValue: 10.0]
-        profile.genreRepresentativeTitles = [StandardGenre.xuanhuan.rawValue: "夜无疆", "玄幻": "夜无疆"]
+        profile.genreRepresentativeTitles = [StandardGenre.xuanhuan.rawValue: "夜无疆"]
         profile.representativeTitles = ["夜无疆"]
 
         let personalized = (0..<6).map {

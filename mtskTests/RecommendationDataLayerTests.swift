@@ -1399,6 +1399,8 @@ final class RecommendationDataLayerTests: XCTestCase {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let suite = "RecommendationPendingRefill.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
+            // 隔离简繁变体空结果自动补搜，避免含异体字的轮换词（如「悬疑」→「懸疑」）在空结果时多计一次模拟搜索调用。
+            defaults.set(false, forKey: SearchBooksUseCase.autoVariantFallbackDefaultsKey)
             let textSource = Self.makeEnrichmentTestSource(alias: textAlias, sourceType: "text")
             let audioSource = Self.makeEnrichmentTestSource(alias: audioAlias, sourceType: "audio")
             let repo = ControllableSourceRepository(
