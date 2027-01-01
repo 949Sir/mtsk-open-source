@@ -1096,6 +1096,90 @@ final class RecommendationDataLayerTests: XCTestCase {
         let duplicateAdded = await vm.addToBookshelf(sameAuthorACrossSource)
         XCTAssertFalse(duplicateAdded, "同名同作者跨源应保持已在书架，不重复入架")
     }
+
+    func testMergingMissingMetadataPreservesExistingValuesAndFillsDesc() {
+        let original = SearchBookItem(
+            sourceID: "src-a",
+            sourceName: "书源甲",
+            sourceType: "text",
+            weight: 10,
+            bookName: "示例书",
+            author: "作者甲",
+            detailUrl: "https://a.example/book/1",
+            url: nil,
+            cover: "https://a.example/hi-res.jpg",
+            desc: nil,
+            category: "都市",
+            status: nil,
+            lastChapterTitle: nil,
+            origins: ["src-a"]
+        )
+        let incoming = SearchBookItem(
+            sourceID: "src-a",
+            sourceName: "书源甲",
+            sourceType: "text",
+            weight: 10,
+            bookName: "示例书",
+            author: "作者甲",
+            detailUrl: "https://a.example/book/1",
+            url: nil,
+            cover: "https://a.example/low-res.jpg",
+            desc: "十年下山修仙完整简介",
+            category: "玄幻",
+            status: "连载",
+            lastChapterTitle: "第100章",
+            origins: ["src-a"]
+        )
+        let merged = original.mergingMissingMetadata(from: incoming)
+        XCTAssertEqual(merged.cover, "https://a.example/hi-res.jpg", "已有高分封面不得被覆盖")
+        XCTAssertEqual(merged.category, "都市", "已有分类不得被覆盖")
+        XCTAssertEqual(merged.desc, "十年下山修仙完整简介", "缺失简介应被补全")
+        XCTAssertEqual(merged.status, "连载")
+        XCTAssertEqual(merged.lastChapterTitle, "第100章")
+    }
+
+    func testRankingRecallSelectEntriesTargetsPreferredGenresAndSkipsDataAndUnwantedOrientations() {
+        func makeEntry(_ id: String, label: String, group: DiscoverFilterGroup) -> DiscoverFilterEntry {
+            DiscoverFilterEntry(id: id, label: label, actionKey: id, group: group)
+        }
+        let entries = [
+            makeEntry("data-top", label: "数据榜", group: .data),
+            makeEntry("bl-cat", label: "纯爱", group: .category),
+            makeEntry("female-rank", label: "女频热榜", group: .ranking),
+            makeEntry("male-xuanhuan", label: "玄幻", group: .category),
+            makeEntry("global-rank", label: "总热榜", group: .ranking),
+            makeEntry("explore-scifi", label: "科幻", group: .category)
+        ]
+
+        // rotation 0（偶数）：个性化玄幻分类 + 频道兼容总热榜（跳过 .data、纯爱与女频热榜）。
+        let pickedEven = RecommendationRankingRecall.selectEntries(
+            entries,
+            preferredGenres: [StandardGenre.xuanhuan.rawValue],
+            preferredChannels: [.male],
+            preferredOrientations: [],
+            exploreGenre: "科幻",
+            rotation: 0,
+            maxPerSource: 2
+        )
+        XCTAssertEqual(pickedEven.count, 2)
+        XCTAssertEqual(pickedEven[0], .init(entryID: "male-xuanhuan", lane: .personalized, isRanking: false))
+        XCTAssertEqual(pickedEven[1], .init(entryID: "global-rank", lane: .popular, isRanking: true))
+        XCTAssertFalse(pickedEven.contains { ["data-top", "bl-cat", "female-rank"].contains($0.entryID) })
+
+        // rotation 1（奇数）：个性化玄幻分类 + 探索科幻分类。
+        let pickedOdd = RecommendationRankingRecall.selectEntries(
+            entries,
+            preferredGenres: [StandardGenre.xuanhuan.rawValue],
+            preferredChannels: [.male],
+            preferredOrientations: [],
+            exploreGenre: "科幻",
+            rotation: 1,
+            maxPerSource: 2
+        )
+        XCTAssertEqual(pickedOdd.count, 2)
+        XCTAssertEqual(pickedOdd[0], .init(entryID: "male-xuanhuan", lane: .personalized, isRanking: false))
+        XCTAssertEqual(pickedOdd[1], .init(entryID: "explore-scifi", lane: .explore, isRanking: false))
+    }
 }
 
 private actor ScriptedRecommendationProgressRepo: ReadingHistoryRepositoryProtocol {

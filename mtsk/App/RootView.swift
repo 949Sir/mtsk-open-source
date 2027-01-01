@@ -492,7 +492,8 @@ struct RootView: View {
                 categoryRepository: container.bookCategoryRepository,
                 fetchSourceBookWorldUseCase: container.fetchSourceBookWorldUseCase,
                 discoverEntryResolver: container.discoverEntryResolver,
-                promoteBookToBookshelfUseCase: container.promoteBookToBookshelfUseCase
+                promoteBookToBookshelfUseCase: container.promoteBookToBookshelfUseCase,
+                fetchBookDetailUseCase: container.fetchBookDetailUseCase
             )
         )
         _homeMeViewModel = StateObject(
