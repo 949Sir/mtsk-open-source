@@ -874,7 +874,10 @@ enum LegadoAndroidCompatScript {
 
         function makeMultipartBody(boundaryText, mediaType, parts) {
           var typeText = mediaTypeString(mediaType);
-          var serialized = serializeParts(boundaryText, parts);
+          // Snapshot the builder's parts so reusing the Builder after build()
+          // cannot change an already-built body's count, bytes or length.
+          var bodyParts = parts.slice();
+          var serialized = serializeParts(boundaryText, bodyParts);
           return {
             __legadoRequestBody: true,
             __legadoMultipartBody: true,
@@ -883,14 +886,14 @@ enum LegadoAndroidCompatScript {
             type: function () { return parseMediaType(typeText); },
             boundary: function () { return boundaryText; },
             contentTypeString: function () { return typeText + "; boundary=" + boundaryText; },
-            size: function () { return parts.length; },
-            parts: function () { return wrapPartList(parts); },
+            size: function () { return bodyParts.length; },
+            parts: function () { return wrapPartList(bodyParts); },
             part: function (index) {
               var i = Number(index) | 0;
-              if (i < 0 || i >= parts.length) {
-                throw new Error("java.lang.IndexOutOfBoundsException: index " + i + " out of bounds for length " + parts.length);
+              if (i < 0 || i >= bodyParts.length) {
+                throw new Error("java.lang.IndexOutOfBoundsException: index " + i + " out of bounds for length " + bodyParts.length);
               }
-              return parts[i];
+              return bodyParts[i];
             },
             contentLength: function () { return serialized.length; }
           };

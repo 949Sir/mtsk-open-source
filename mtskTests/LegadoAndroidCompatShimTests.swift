@@ -344,8 +344,54 @@ final class LegadoAndroidCompatShimTests: XCTestCase {
         XCTAssertEqual(defaults, "multipart/mixed|36|true")
     }
 
-    func testMultipartBodyRejectsInvalidBuildersAndParts() {
-        assertJSError(
+    func testMultipartBodyBuildSnapshotsPartsWhenBuilderIsReused() throws {
+        let result = try js(#"""
+        var MP = Packages.okhttp3.MultipartBody;
+        var builder = new MP.Builder('SNAP');
+        builder.addFormDataPart('a', '1');
+        var bodyA = builder.build();
+        var sizeA = bodyA.size();
+        var lengthA = bodyA.contentLength();
+        var wireA = _nativeBytesToStr(bodyA.data, 'UTF-8');
+        var missingPartError = '';
+        try { bodyA.part(1); } catch (e) { missingPartError = String(e.message); }
+        builder.addFormDataPart('b', '2');
+        var bodyB = builder.build();
+        [
+          bodyA.size(),
+          bodyA.parts().size(),
+          bodyA.contentLength() === lengthA,
+          _nativeBytesToStr(bodyA.data, 'UTF-8') === wireA,
+          bodyA.part(0).body().data,
+          missingPartError,
+          bodyB.size(),
+          bodyB.parts().size(),
+          bodyB.part(0).body().data,
+          bodyB.part(1).body().data,
+          bodyB.contentLength() > lengthA,
+          wireA,
+          _nativeBytesToStr(bodyB.data, 'UTF-8')
+        ].join('~')
+        """#)
+        let expected = [
+            "1",
+            "1",
+            "true",
+            "true",
+            "1",
+            "java.lang.IndexOutOfBoundsException: index 1 out of bounds for length 1",
+            "2",
+            "2",
+            "1",
+            "2",
+            "true",
+            "--SNAP\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Length: 1\r\n\r\n1\r\n--SNAP--\r\n",
+            "--SNAP\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Length: 1\r\n\r\n1\r\n--SNAP\r\nContent-Disposition: form-data; name=\"b\"\r\nContent-Length: 1\r\n\r\n2\r\n--SNAP--\r\n"
+        ].joined(separator: "~")
+        XCTAssertEqual(result, expected)
+    }
+
+    func testMultipartBodyRejectsInvalidBuildersAndParts() {        assertJSError(
             "new Packages.okhttp3.MultipartBody.Builder('B').build()",
             contains: "IllegalStateException"
         )
