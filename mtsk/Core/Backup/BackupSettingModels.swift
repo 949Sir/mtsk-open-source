@@ -287,6 +287,9 @@ enum AppSettingRegistry {
         .init("com.mtsk.readaloud.pill_edge", .string, owner: .speechSettings),
         .init("com.mtsk.readaloud.pill_fraction", .double, owner: .speechSettings),
         .init("com.mtsk.audiobook.display_mode", .string, owner: .speechSettings),
+        .init("com.mtsk.readaloud.playback_rate", .double, owner: .speechSettings, rule: .doubleRange(0.5...2.0)),
+        .init("com.mtsk.tts.enable_prefetch.v1", .bool, owner: .speechSettings),
+        .init("com.mtsk.tts.max_cache_size.v1", .int, owner: .speechSettings, rule: .intRange((10 * 1024 * 1024)...(10 * 1024 * 1024 * 1024))),
 
         // WebDAV 连接设置（autoSync 与 lastAutoSyncAt 仅存在于 fullBackup，严禁进入 localSelective）
         .init("webdav.endpoint", .string, owner: .webDAVSettings, rule: .urlOrEmpty),
