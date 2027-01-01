@@ -980,6 +980,7 @@ enum RecommendationRankingRecall {
         exploreGenre: String? = nil,
         additionalExploreGenres: [String] = [],
         preferExplore: Bool = false,
+        rankingOnly: Bool = false,
         rotation: Int = 0,
         maxPerSource: Int = 2
     ) -> [SelectedEntry] {
@@ -1004,6 +1005,7 @@ enum RecommendationRankingRecall {
 
         for entry in entries {
             guard entry.group != .data, trimmedNonEmptyString(entry.label) != nil else { continue }
+            if rankingOnly, entry.group != .ranking { continue }
             let taxonomy = ContentTaxonomy.classify(category: entry.label)
             // 未读过纯爱/百合/女尊时，不主动拉取对应小众性向发现页，避免串推。
             if taxonomy.orientations.contains(where: { $0.requiresExplicitPreference && !preferredOrientations.contains($0) }) {

@@ -223,6 +223,8 @@ final class RecommendationFeedViewModel: ObservableObject {
     private var sessionSeenKeys: Set<String> = []
     /// 本会话已执行过缺池补召回的筛选/档位键，避免无对应书源时反复触发请求。
     private var refilledScopesThisSession: Set<String> = []
+    /// 当前正在运行的定向补召回范围键（非 nil 表示 `activeTask` 是定向补召回而非主管线，切新筛选时可直接替换）。
+    private var activeTargetedRefillScopeKey: String?
     /// 快照期后台自动补刷抑制流式中间发布：等全路收齐一次性原子更新，不打断当前阅读视口。
     private var suppressesStreamingPublish = false
 
@@ -721,17 +723,28 @@ final class RecommendationFeedViewModel: ObservableObject {
         pendingExposureKeys = []
     }
 
-    // MARK: - 视口按需静默补全简介（有界、零阅读副作用）
+    // MARK: - 视口按需静默补全简介（有界、零阅读副作用、按 token/generation 严格隔离）
 
     private static let maxConcurrentMetadataEnrichments = 2
     private static let maxQueuedMetadataEnrichments = 12
     private static let maxAttemptedEnrichmentIDs = 300
     private static let metadataEnrichmentTimeout: TimeInterval = 4.0
 
+    private struct InFlightEnrichment {
+        let token: UUID
+        let generation: Int
+        let itemID: String
+        let sourceID: String
+        let task: Task<Void, Never>
+    }
+
+    /// 仅由当前代次非外部取消结束的任务写入（完成/超时/跳过死源或 WebView），消除取消与重试的竞态。
     private var attemptedEnrichmentIDs: Set<String> = []
     private var pendingEnrichmentQueue: [SearchBookItem] = []
-    private var activeEnrichmentTasks: [String: Task<Void, Never>] = [:]
-    private var activeEnrichmentSourceIDs: Set<String> = []
+    /// 单一真相源：按唯一 `token` 追踪所有真实在途任务（含已取消但尚未退出 `defer` 的老任务），
+    /// 真实并发严格 ≤ 2 且同源严格不重入；老任务退出只能清理自身 `token`，绝不误删新任务或新同源占位。
+    private var inFlightEnrichments: [UUID: InFlightEnrichment] = [:]
+    private var enrichmentGeneration: Int = 0
     private var pendingEnrichmentSnapshotTask: Task<Void, Never>?
 
     /// 推荐条目停留在视口且列表接口未返回简介时，按需静默补全一次详情元数据：
@@ -745,7 +758,9 @@ final class RecommendationFeedViewModel: ObservableObject {
             return
         }
         guard !attemptedEnrichmentIDs.contains(item.id),
-              activeEnrichmentTasks[item.id] == nil else { return }
+              !inFlightEnrichments.values.contains(where: { $0.itemID == item.id && $0.generation == enrichmentGeneration }) else {
+            return
+        }
         pendingEnrichmentQueue.removeAll { $0.id == item.id }
         pendingEnrichmentQueue.append(item)
         if pendingEnrichmentQueue.count > Self.maxQueuedMetadataEnrichments {
@@ -756,45 +771,70 @@ final class RecommendationFeedViewModel: ObservableObject {
 
     private func drainMetadataEnrichmentQueue() {
         guard let fetchBookDetailUseCase else { return }
-        while activeEnrichmentTasks.count < Self.maxConcurrentMetadataEnrichments {
-            // LIFO：优先补全用户当前停留在屏幕上的最新条目，且同一书源不同时并发多条。
-            guard let queueIndex = pendingEnrichmentQueue.lastIndex(where: { !activeEnrichmentSourceIDs.contains($0.sourceID) }) else {
+        while inFlightEnrichments.count < Self.maxConcurrentMetadataEnrichments {
+            // LIFO：优先补全用户当前停留在屏幕上的最新条目；真实在途（含未退出的取消老任务）的同源与同 ID 均不重入。
+            guard let queueIndex = pendingEnrichmentQueue.lastIndex(where: { queued in
+                !inFlightEnrichments.values.contains { $0.sourceID == queued.sourceID || $0.itemID == queued.itemID }
+            }) else {
                 return
             }
             let item = pendingEnrichmentQueue.remove(at: queueIndex)
-            guard !attemptedEnrichmentIDs.contains(item.id),
-                  activeEnrichmentTasks[item.id] == nil else { continue }
-            if attemptedEnrichmentIDs.count >= Self.maxAttemptedEnrichmentIDs {
-                attemptedEnrichmentIDs = Set(activeEnrichmentTasks.keys)
+            guard !attemptedEnrichmentIDs.contains(item.id) else { continue }
+            let token = UUID()
+            let generation = enrichmentGeneration
+            let task = Task { [weak self] in
+                await self?.runMetadataEnrichment(
+                    for: item,
+                    token: token,
+                    generation: generation,
+                    useCase: fetchBookDetailUseCase
+                )
             }
-            attemptedEnrichmentIDs.insert(item.id)
-            activeEnrichmentSourceIDs.insert(item.sourceID)
-            activeEnrichmentTasks[item.id] = Task { [weak self] in
-                await self?.runMetadataEnrichment(for: item, useCase: fetchBookDetailUseCase)
-            }
+            inFlightEnrichments[token] = InFlightEnrichment(
+                token: token,
+                generation: generation,
+                itemID: item.id,
+                sourceID: item.sourceID,
+                task: task
+            )
         }
     }
 
-    private func runMetadataEnrichment(for item: SearchBookItem, useCase: FetchBookDetailUseCase) async {
+    private func runMetadataEnrichment(
+        for item: SearchBookItem,
+        token: UUID,
+        generation: Int,
+        useCase: FetchBookDetailUseCase
+    ) async {
+        var shouldMarkAttempted = false
         defer {
-            activeEnrichmentTasks.removeValue(forKey: item.id)
-            activeEnrichmentSourceIDs.remove(item.sourceID)
-            if Task.isCancelled {
-                // 仅外部取消（离页/重载）移除已尝试标记，下次滑入视口可重试；超时/失败/无简介仍防反复重查。
-                attemptedEnrichmentIDs.remove(item.id)
-            } else {
-                drainMetadataEnrichmentQueue()
+            inFlightEnrichments.removeValue(forKey: token)
+            if shouldMarkAttempted, generation == enrichmentGeneration {
+                if attemptedEnrichmentIDs.count >= Self.maxAttemptedEnrichmentIDs {
+                    attemptedEnrichmentIDs = Set(inFlightEnrichments.values.map(\.itemID))
+                }
+                attemptedEnrichmentIDs.insert(item.id)
             }
+            // 无论正常完成还是取消退出，释放真实在途槽位后立即唤醒等待中的新任务。
+            drainMetadataEnrichmentQueue()
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, generation == enrichmentGeneration else { return }
         if let record = SourceSearchHealthStore.shared.healthByAlias()[item.sourceID],
            SourceHealthScore.isDead(consecutiveFailures: record.consecutiveFailures) {
+            shouldMarkAttempted = true
             return
         }
-        guard let stored = try? await sourceRepository.resolveBookSource(alias: item.sourceID),
-              !Task.isCancelled else { return }
+        let stored = try? await sourceRepository.resolveBookSource(alias: item.sourceID)
+        guard !Task.isCancelled, generation == enrichmentGeneration else { return }
+        guard let stored else {
+            shouldMarkAttempted = true
+            return
+        }
         guard !Self.detailActionRequiresWebView(stored, detailURL: item.detailUrl),
-              Self.detailActionMayProvideDesc(stored) else { return }
+              Self.detailActionMayProvideDesc(stored) else {
+            shouldMarkAttempted = true
+            return
+        }
 
         let bookContext = SourceProbeBookContext.search(item)
         let timeoutNanos = UInt64(Self.metadataEnrichmentTimeout * 1_000_000_000)
@@ -817,7 +857,9 @@ final class RecommendationFeedViewModel: ObservableObject {
             timeoutTask.cancel()
         }
         timeoutTask.cancel()
-        guard !Task.isCancelled, let detail else { return }
+        guard !Task.isCancelled, generation == enrichmentGeneration else { return }
+        shouldMarkAttempted = true
+        guard let detail else { return }
         applyEnrichedMetadata(for: item.id, detail: detail)
     }
 
@@ -870,12 +912,13 @@ final class RecommendationFeedViewModel: ObservableObject {
     }
 
     private func cancelMetadataEnrichments(flushSnapshot: Bool) {
+        enrichmentGeneration += 1
         pendingEnrichmentQueue.removeAll()
-        for task in activeEnrichmentTasks.values {
-            task.cancel()
+        // 只发取消信号，保留 `inFlightEnrichments` 直到各任务 `defer` 真正退出，
+        // 让尚未退出的旧网络请求继续真实计入并发 ≤ 2 与同源占位。
+        for entry in inFlightEnrichments.values {
+            entry.task.cancel()
         }
-        activeEnrichmentTasks.removeAll()
-        activeEnrichmentSourceIDs.removeAll()
         let hadPendingSnapshot = pendingEnrichmentSnapshotTask != nil
         pendingEnrichmentSnapshotTask?.cancel()
         pendingEnrichmentSnapshotTask = nil
@@ -967,18 +1010,35 @@ final class RecommendationFeedViewModel: ObservableObject {
         publishFeedThrottled()
     }
 
-    // MARK: - 缺池按需定向补召回（统一处理「多换口味」与媒体/频道切筛选缺候选）
+    // MARK: - 缺池按需定向补召回（统一处理探索/贴合切档位与媒体/频道切筛选缺候选）
 
     private static let minFilteredFeedCountBeforeRefill = 12
 
     private func triggerPresetDeficitRefillIfNeeded(preset: RecommendationExplorationPreset) {
-        guard !isWorking, explorationPreset == preset, mediaFilter == .all, channelFilter == .all else { return }
+        guard !isWorking,
+              explorationPreset == preset,
+              mediaFilter == .all || mediaFilter == .text,
+              channelFilter == .all else { return }
         let targetBase = max(feed.count, 20)
-        let neededExplore = Int((Double(min(60, targetBase)) * preset.quota.explore).rounded(.up))
+        let cappedBase = Double(min(60, targetBase))
+        let neededExplore = Int((cappedBase * preset.quota.explore).rounded(.up))
         let actualExplore = feed.filter { $0.reason.hasPrefix("换个口味") }.count
-        guard actualExplore < neededExplore else { return }
+        let exploreDeficit = actualExplore < neededExplore
+        var personalizedDeficit = false
+        if enabled, profile != nil {
+            let neededPersonalized = Int((cappedBase * preset.quota.personalized).rounded(.up))
+            let availablePersonalized = candidates.keys.reduce(into: 0) { count, id in
+                if candidateLanes[id] == .personalized { count += 1 }
+            }
+            personalizedDeficit = availablePersonalized < neededPersonalized
+        }
+        guard exploreDeficit || personalizedDeficit else {
+            // 本地候选池已满足新档位配比：同步落盘快照，避免 30 分钟内冷启恢复旧档位。
+            saveFeedSnapshot()
+            return
+        }
         guard refilledScopesThisSession.insert("preset:\(preset.rawValue)").inserted else { return }
-        logger.log("[recommend] preset deficit refill preset=\(preset.rawValue) actualExplore=\(actualExplore) need=\(neededExplore) feed=\(feed.count)", category: "diagnostic")
+        logger.log("[recommend] preset deficit refill preset=\(preset.rawValue) explore=\(actualExplore)/\(neededExplore) personalizedDeficit=\(personalizedDeficit) feed=\(feed.count)", category: "diagnostic")
         reload(advanceKeyword: false, isUserInitiated: true)
     }
 
@@ -986,19 +1046,24 @@ final class RecommendationFeedViewModel: ObservableObject {
         media: RecommendationMediaFilter,
         channel: RecommendationChannelFilter
     ) {
-        guard !isWorking, mediaFilter == media, channelFilter == channel else { return }
+        guard mediaFilter == media, channelFilter == channel else { return }
         guard media != .all || channel != .all else { return }
         guard feed.count < Self.minFilteredFeedCountBeforeRefill else { return }
+        // 主管线运行中不抢占；但若是旧筛选的定向补召回在跑，允许切新筛选直接替换之。
+        if isWorking, activeTargetedRefillScopeKey == nil { return }
         let scopeKey = "filter:\(media.rawValue):\(channel.rawValue)"
-        guard refilledScopesThisSession.insert(scopeKey).inserted else { return }
-        startTargetedRefill(mediaFilter: media, channelFilter: channel)
+        guard activeTargetedRefillScopeKey != scopeKey,
+              !refilledScopesThisSession.contains(scopeKey) else { return }
+        startTargetedRefill(scopeKey: scopeKey, mediaFilter: media, channelFilter: channel)
     }
 
     private func startTargetedRefill(
+        scopeKey: String,
         mediaFilter targetMedia: RecommendationMediaFilter,
         channelFilter targetChannel: RecommendationChannelFilter
     ) {
         pipelineOrigin = .page
+        activeTargetedRefillScopeKey = scopeKey
         cancelMetadataEnrichments(flushSnapshot: false)
         pendingPublishTask?.cancel()
         pendingPublishTask = nil
@@ -1008,12 +1073,18 @@ final class RecommendationFeedViewModel: ObservableObject {
         runID += 1
         let id = runID
         activeTask = Task { [weak self] in
-            await self?.runTargetedRefill(id: id, mediaFilter: targetMedia, channelFilter: targetChannel)
+            await self?.runTargetedRefill(
+                id: id,
+                scopeKey: scopeKey,
+                mediaFilter: targetMedia,
+                channelFilter: targetChannel
+            )
         }
     }
 
     private func runTargetedRefill(
         id: Int,
+        scopeKey: String,
         mediaFilter targetMedia: RecommendationMediaFilter,
         channelFilter targetChannel: RecommendationChannelFilter
     ) async {
@@ -1024,56 +1095,63 @@ final class RecommendationFeedViewModel: ObservableObject {
             if id == runID {
                 isWorking = false
                 statusText = ""
+                activeTargetedRefillScopeKey = nil
                 activeTask = nil
             }
         }
         let historyKeywords = fetchSearchHistoryUseCase.execute().map(\.keyword)
-        let routes = Array(
-            RecommendationKeywordPlanner.planRoutes(
-                profile: enabled ? profile : nil,
-                historyKeywords: historyKeywords,
-                historyCount: enabled ? historyViewModel.items.count : 0,
-                rotation: keywordRotation,
-                explorationPreset: explorationPreset,
-                mediaFilter: targetMedia,
-                channelFilter: targetChannel
-            ).prefix(2)
-        )
+        // 「书源热榜」只看带榜单名次的书源榜入口，跳过普通关键词搜索避免 100% 被过滤空转。
+        let routes: [RecommendationRecallRoute] = targetChannel == .ranking
+            ? []
+            : Array(
+                RecommendationKeywordPlanner.planRoutes(
+                    profile: enabled ? profile : nil,
+                    historyKeywords: historyKeywords,
+                    historyCount: enabled ? historyViewModel.items.count : 0,
+                    rotation: keywordRotation,
+                    explorationPreset: explorationPreset,
+                    mediaFilter: targetMedia,
+                    channelFilter: targetChannel
+                ).prefix(2)
+            )
         let scope = Self.searchScope(for: targetMedia)
         let exploreKeywords = routes.filter { $0.lane == .explore }.map(\.keyword)
         async let discoverItems = fetchRankingCandidates(
             rotation: batchSeed,
             exploreGenres: exploreKeywords,
             preferExplore: explorationPreset == .adventurous,
+            rankingOnly: targetChannel == .ranking,
             mediaFilter: targetMedia,
             channelFilter: targetChannel
         )
-        let searchUseCase = searchBooksUseCase
-        let seed = batchSeed
-        await withTaskGroup(of: (route: RecommendationRecallRoute, response: SearchBooksResponse?).self) { group in
-            for (routeIndex, route) in routes.enumerated() {
-                group.addTask {
-                    let response = try? await searchUseCase.execute(
-                        keyword: route.keyword,
-                        scope: scope,
-                        resultFilter: .noFilter,
-                        page: 1,
-                        observer: NoOpSearchProgressObserver(),
-                        maxTargetSources: Self.sourcesPerRoute,
-                        sourceWindowOffset: seed * Self.sourcesPerRoute + routeIndex * 17,
-                        maxItemsPerSource: Self.itemsPerSource,
-                        recallBudget: .standard
-                    )
-                    return (route, response)
+        if !routes.isEmpty {
+            let searchUseCase = searchBooksUseCase
+            let seed = batchSeed
+            await withTaskGroup(of: (route: RecommendationRecallRoute, response: SearchBooksResponse?).self) { group in
+                for (routeIndex, route) in routes.enumerated() {
+                    group.addTask {
+                        let response = try? await searchUseCase.execute(
+                            keyword: route.keyword,
+                            scope: scope,
+                            resultFilter: .noFilter,
+                            page: 1,
+                            observer: NoOpSearchProgressObserver(),
+                            maxTargetSources: Self.sourcesPerRoute,
+                            sourceWindowOffset: seed * Self.sourcesPerRoute + routeIndex * 17,
+                            maxItemsPerSource: Self.itemsPerSource,
+                            recallBudget: .standard
+                        )
+                        return (route, response)
+                    }
                 }
-            }
-            for await result in group {
-                guard id == runID, !Task.isCancelled else {
-                    group.cancelAll()
-                    break
-                }
-                if let response = result.response {
-                    merge(response.items, lane: result.route.lane)
+                for await result in group {
+                    guard id == runID, !Task.isCancelled else {
+                        group.cancelAll()
+                        break
+                    }
+                    if let response = result.response {
+                        merge(response.items, lane: result.route.lane)
+                    }
                 }
             }
         }
@@ -1081,6 +1159,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         let discoverBatches = await discoverItems
         guard id == runID, !Task.isCancelled else { return }
         mergeDiscoverRecall(discoverBatches)
+        refilledScopesThisSession.insert(scopeKey)
         await publishFeedAndWait()
         logger.log("[recommend] targeted refill media=\(targetMedia.rawValue) channel=\(targetChannel.rawValue) feed=\(feed.count)", category: "diagnostic")
     }
@@ -1135,6 +1214,7 @@ final class RecommendationFeedViewModel: ObservableObject {
 
     private func reload(advanceKeyword: Bool, origin: PipelineOrigin = .page, isUserInitiated: Bool = false) {
         pipelineOrigin = origin
+        activeTargetedRefillScopeKey = nil
         // 换一批/刷新/授权变化都回到首屏分页；流式发布本身不重置已放行页数。
         paging.reset()
         flushPendingExposures()
@@ -1377,6 +1457,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         rotation: Int,
         exploreGenres: [String] = [],
         preferExplore: Bool = false,
+        rankingOnly: Bool = false,
         mediaFilter targetMedia: RecommendationMediaFilter = .all,
         channelFilter targetChannel: RecommendationChannelFilter = .all
     ) async -> [(item: SearchBookItem, rank: Int?, lane: RecommendationLane)] {
@@ -1454,6 +1535,7 @@ final class RecommendationFeedViewModel: ObservableObject {
                         exploreGenre: primaryExplore,
                         additionalExploreGenres: extraExplore,
                         preferExplore: preferExplore,
+                        rankingOnly: rankingOnly,
                         rotation: rotation + sourceIndex,
                         maxPerSource: 2
                     )
@@ -1607,11 +1689,7 @@ final class RecommendationFeedViewModel: ObservableObject {
     }
 
     private func promoteLane(for itemID: String, to lane: RecommendationLane) {
-        // 通道归属优先级：personalized > explore > popular，避免后到的热门榜覆盖探索归属。
-        let existing = candidateLanes[itemID]
-        if existing == nil || lane == .personalized || (existing == .popular && lane == .explore) {
-            candidateLanes[itemID] = lane
-        }
+        candidateLanes[itemID] = BookRankingEngine.higherPriorityLane(candidateLanes[itemID], lane)
     }
 
     private func merge(_ items: [SearchBookItem], lane: RecommendationLane = .popular) {

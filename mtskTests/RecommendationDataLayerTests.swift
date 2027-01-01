@@ -1112,6 +1112,7 @@ final class RecommendationDataLayerTests: XCTestCase {
             category: "都市",
             status: nil,
             lastChapterTitle: nil,
+            wordCount: nil,
             origins: ["src-a"]
         )
         let incoming = SearchBookItem(
@@ -1128,6 +1129,7 @@ final class RecommendationDataLayerTests: XCTestCase {
             category: "玄幻",
             status: "连载",
             lastChapterTitle: "第100章",
+            wordCount: nil,
             origins: ["src-a"]
         )
         let merged = original.mergingMissingMetadata(from: incoming)
@@ -1140,7 +1142,14 @@ final class RecommendationDataLayerTests: XCTestCase {
 
     func testRankingRecallSelectEntriesTargetsPreferredGenresAndSkipsDataAndUnwantedOrientations() {
         func makeEntry(_ id: String, label: String, group: DiscoverFilterGroup) -> DiscoverFilterEntry {
-            DiscoverFilterEntry(id: id, label: label, actionKey: id, group: group)
+            DiscoverFilterEntry(
+                id: id,
+                label: label,
+                actionKey: id,
+                filterKey: nil,
+                filterValue: nil,
+                group: group
+            )
         }
         let entries = [
             makeEntry("data-top", label: "数据榜", group: .data),
@@ -1179,6 +1188,204 @@ final class RecommendationDataLayerTests: XCTestCase {
         XCTAssertEqual(pickedOdd.count, 2)
         XCTAssertEqual(pickedOdd[0], .init(entryID: "male-xuanhuan", lane: .personalized, isRanking: false))
         XCTAssertEqual(pickedOdd[1], .init(entryID: "explore-scifi", lane: .explore, isRanking: false))
+
+        // rankingOnly 模式下仅挑选 .ranking 入口，不拉普通分类页。
+        let pickedRankingOnly = RecommendationRankingRecall.selectEntries(
+            entries,
+            preferredGenres: [StandardGenre.xuanhuan.rawValue],
+            preferredChannels: [.male],
+            preferredOrientations: [],
+            exploreGenre: "科幻",
+            rankingOnly: true,
+            rotation: 0,
+            maxPerSource: 2
+        )
+        XCTAssertEqual(pickedRankingOnly, [.init(entryID: "global-rank", lane: .popular, isRanking: true)])
+    }
+
+    @MainActor
+    func testMetadataEnrichmentTokenIsolationPreservesConcurrencyAndSameSourceGuardAcrossReloadAndClear() async throws {
+        let savedEnabled = BookRecommendationPreference.isEnabled
+        let savedConsent = BookRecommendationPreference.hasSeenConsent
+        let savedProfileVersion = BookRecommendationPreference.profileVersion
+        defer {
+            BookRecommendationPreference.isEnabled = savedEnabled
+            BookRecommendationPreference.hasSeenConsent = savedConsent
+            BookRecommendationPreference.profileVersion = savedProfileVersion
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let testTag = UUID().uuidString.prefix(6)
+        let src1 = "enrich-src-1-\(testTag)"
+        let src2 = "enrich-src-2-\(testTag)"
+        let src3 = "enrich-src-3-\(testTag)"
+        let storedSources = [
+            Self.makeEnrichmentTestSource(alias: src1),
+            Self.makeEnrichmentTestSource(alias: src2),
+            Self.makeEnrichmentTestSource(alias: src3)
+        ]
+        let sourceRepo = ControllableSourceRepository(aliases: [], storedSources: storedSources)
+        let runner = GatedEnrichmentDetailRunner()
+        let logger = AppLogger(persistentDirectory: root)
+        let searchUseCase = SearchBooksUseCase(
+            environment: .current,
+            sourceRepository: sourceRepo,
+            runner: NoOpRecommendationRunner(),
+            deduplicator: SearchResultDeduplicator()
+        )
+        let historySuite = "RecommendationEnrichment.\(UUID().uuidString)"
+        let historyDefaults = UserDefaults(suiteName: historySuite)!
+        defer { historyDefaults.removePersistentDomain(forName: historySuite) }
+        let vm = RecommendationFeedViewModel(
+            searchBooksUseCase: searchUseCase,
+            fetchSearchHistoryUseCase: FetchSearchHistoryUseCase(defaults: historyDefaults),
+            readingStatsRepository: EmptyRecommendationReadingStatsRepo(),
+            logger: logger,
+            sourceRepository: sourceRepo,
+            progressRepository: ScriptedRecommendationProgressRepo(),
+            localBookLibrary: LocalBookLibrary(rootURL: root),
+            fetchBookDetailUseCase: FetchBookDetailUseCase(sourceRepository: sourceRepo, runner: runner)
+        )
+        defer { vm.pageDidDisappear() }
+
+        func makeEntry(sourceID: String, title: String, url: String) -> RecommendedBook {
+            let item = SearchBookItem(
+                sourceID: sourceID,
+                sourceName: sourceID,
+                sourceType: "text",
+                weight: 10,
+                bookName: title,
+                author: "测试作者",
+                detailUrl: url,
+                url: nil,
+                cover: nil,
+                desc: nil,
+                category: "玄幻",
+                status: nil,
+                lastChapterTitle: nil,
+                wordCount: nil,
+                origins: [sourceID]
+            )
+            return RecommendedBook(item: item, score: 1, reason: "测试", genre: "玄幻", mediaKind: .text)
+        }
+
+        func settleScheduling() async {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        // 1. A（src-1）启动挂起 → refresh() 重载取消旧代次 → B（同源 src-1）与 D（异源 src-2）入队：
+        //    A 尚未退出前，B 不得同源重入，D 占用第 2 个并发槽；A 延迟退出只能释放自身 token，
+        //    不得清掉 D 的占用，且自动唤醒 B；随后 C（同源 src-1）入队不得与 B 并行，E（src-3）不得突破并发 ≤ 2。
+        let entryA = makeEntry(sourceID: src1, title: "书A", url: "https://s1.example/a")
+        let entryB = makeEntry(sourceID: src1, title: "书B", url: "https://s1.example/b")
+        let entryC = makeEntry(sourceID: src1, title: "书C", url: "https://s1.example/c")
+        let entryD = makeEntry(sourceID: src2, title: "书D", url: "https://s2.example/d")
+        let entryE = makeEntry(sourceID: src3, title: "书E", url: "https://s3.example/e")
+
+        vm.enrichMetadataIfNeeded(for: entryA)
+        await runner.waitUntilStarted(url: entryA.item.detailUrl, occurrence: 1)
+
+        vm.refresh()
+        vm.enrichMetadataIfNeeded(for: entryB)
+        vm.enrichMetadataIfNeeded(for: entryD)
+        await runner.waitUntilStarted(url: entryD.item.detailUrl, occurrence: 1)
+        await settleScheduling()
+
+        let startedBeforeARelease = await runner.startedCount(for: entryB.item.detailUrl)
+        XCTAssertEqual(startedBeforeARelease, 0, "旧 A 仍在途时，同源 B 不得并行启动")
+
+        // A 延迟退出：应仅释放自身 token 并唤醒 B，同时保留 D 的 src-2 占用。
+        await runner.release(url: entryA.item.detailUrl, occurrence: 1)
+        await runner.waitUntilStarted(url: entryB.item.detailUrl, occurrence: 1)
+
+        // B（src-1）与 D（src-2）并行在途（并发=2）：此时再入队 C（同源 src-1）与 E（src-3）均须排队。
+        vm.enrichMetadataIfNeeded(for: entryC)
+        vm.enrichMetadataIfNeeded(for: entryE)
+        await settleScheduling()
+        let startedCWhileBActive = await runner.startedCount(for: entryC.item.detailUrl)
+        let startedEWhileFull = await runner.startedCount(for: entryE.item.detailUrl)
+        XCTAssertEqual(startedCWhileBActive, 0, "B 占用 src-1 时，同源 C 不得并行")
+        XCTAssertEqual(startedEWhileFull, 0, "已有 2 个在途任务时，E 不得突破并发上限")
+
+        // 释放 D（src-2）→ E（src-3）补入，但同源 C 仍受 B 阻塞；释放 E 后 C 仍受 B 阻塞；释放 B 后 C 启动。
+        await runner.release(url: entryD.item.detailUrl, occurrence: 1)
+        await runner.waitUntilStarted(url: entryE.item.detailUrl, occurrence: 1)
+        await runner.release(url: entryE.item.detailUrl, occurrence: 1)
+        await settleScheduling()
+        let startedCStillBlockedByB = await runner.startedCount(for: entryC.item.detailUrl)
+        XCTAssertEqual(startedCStillBlockedByB, 0, "仅剩 B 占用 src-1 时，同源 C 仍不得重入")
+
+        await runner.release(url: entryB.item.detailUrl, occurrence: 1)
+        await runner.waitUntilStarted(url: entryC.item.detailUrl, occurrence: 1)
+        await runner.release(url: entryC.item.detailUrl, occurrence: 1)
+        await runner.waitUntilIdle()
+
+        // 2. clearProfile() 后同 ID 重入：旧任务退出不得误删新任务占用或阻断新任务执行。
+        let sameIDEntry = makeEntry(sourceID: src1, title: "同ID书", url: "https://s1.example/same")
+        let followUpSameSource = makeEntry(sourceID: src1, title: "同源后继", url: "https://s1.example/same-next")
+
+        vm.enrichMetadataIfNeeded(for: sameIDEntry)
+        await runner.waitUntilStarted(url: sameIDEntry.item.detailUrl, occurrence: 1)
+
+        vm.clearProfile()
+        vm.enrichMetadataIfNeeded(for: sameIDEntry)
+        await settleScheduling()
+        let secondRunBeforeOldExit = await runner.startedCount(for: sameIDEntry.item.detailUrl)
+        XCTAssertEqual(secondRunBeforeOldExit, 1, "旧同 ID 任务仍在途时，新同 ID 任务应排队等待")
+
+        await runner.release(url: sameIDEntry.item.detailUrl, occurrence: 1)
+        await runner.waitUntilStarted(url: sameIDEntry.item.detailUrl, occurrence: 2)
+
+        vm.enrichMetadataIfNeeded(for: followUpSameSource)
+        await settleScheduling()
+        let followUpBeforeNewExit = await runner.startedCount(for: followUpSameSource.item.detailUrl)
+        XCTAssertEqual(followUpBeforeNewExit, 0, "新同 ID 任务占位有效，同源后继不得并行重入")
+
+        await runner.release(url: sameIDEntry.item.detailUrl, occurrence: 2)
+        await runner.waitUntilStarted(url: followUpSameSource.item.detailUrl, occurrence: 1)
+        await runner.release(url: followUpSameSource.item.detailUrl, occurrence: 1)
+        await runner.waitUntilIdle()
+
+        let snapshot = await runner.auditSnapshot()
+        XCTAssertLessThanOrEqual(snapshot.maxConcurrency, 2, "真实并发数不得超过 2")
+        XCTAssertFalse(snapshot.sameSourceOverlap, "同源不得并发重入")
+        XCTAssertEqual(snapshot.startedCounts[sameIDEntry.item.detailUrl], 2)
+    }
+
+    private static func makeEnrichmentTestSource(alias: String) -> StoredSource {
+        let detailAction = SourceAction(
+            actionID: "bookDetail", parserID: "Legado", host: nil, httpHeaders: nil, validConfig: nil,
+            responseFormatType: "html", responseDecryptType: nil, jsParser: nil, requestInfo: "",
+            list: nil, bookName: nil, title: nil, detailUrl: nil, url: nil, author: nil, cover: nil,
+            desc: ".intro", cat: nil, status: nil, lastChapterTitle: nil, updateTime: nil, chapterListUrl: nil,
+            content: nil, nextPageUrl: nil, moreKeys: nil
+        )
+        let normalizedDetail = NormalizedSourceAction(
+            actionID: "bookDetail", parserID: "Legado", host: "", httpHeaders: [:], validConfig: nil,
+            responseFormatType: "html", responseDecryptType: nil, jsParser: nil, requestInfo: "",
+            list: nil, bookName: nil, title: nil, detailUrl: nil, url: nil, author: nil, cover: nil,
+            desc: ".intro", cat: nil, status: nil, lastChapterTitle: nil, updateTime: nil, chapterListUrl: nil,
+            content: nil, nextPageUrl: nil, moreKeys: [:]
+        )
+        let bookSource = BookSource(
+            sourceName: alias, sourceUrl: "https://\(alias).example.test", sourceGroup: nil, sourceType: "text",
+            enable: 1, weight: "0", miniAppVersion: nil, lastModifyTime: nil, httpHeaders: nil,
+            searchBook: detailAction, bookDetail: detailAction, chapterList: detailAction,
+            chapterContent: detailAction, bookWorld: nil, legadoSource: nil, loginUrl: nil
+        )
+        let normalized = NormalizedBookSource(
+            alias: alias, sourceName: alias, sourceUrl: "https://\(alias).example.test", sourceType: "text",
+            isEnabled: true, weight: 0, miniAppVersion: nil, lastModifyTime: nil, httpHeaders: [:],
+            searchBook: normalizedDetail, bookDetail: normalizedDetail, chapterList: normalizedDetail,
+            chapterContent: normalizedDetail, bookWorld: [:], ruleEngine: "legado", legadoSource: nil
+        )
+        return StoredSource(
+            alias: alias, rawJSON: "{}", importedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000), source: bookSource, normalized: normalized
+        )
     }
 }
 
@@ -1288,12 +1495,16 @@ private struct NoOpRecommendationRunner: SourceActionRunning {
     }
 }
 
-/// 可控书源仓库替身：测试中途增源/模拟读取失败，复现召回期间源集变化。
+/// 可控书源仓库替身：测试中途增源/模拟读取失败，复现召回期间源集变化与按源解析详情补全。
 private actor ControllableSourceRepository: SourceRepositoryProtocol {
     private var aliases: [String]
+    private var storedByAlias: [String: StoredSource]
     private var fetchFails = false
 
-    init(aliases: [String]) { self.aliases = aliases }
+    init(aliases: [String], storedSources: [StoredSource] = []) {
+        self.aliases = aliases
+        self.storedByAlias = Dictionary(uniqueKeysWithValues: storedSources.map { ($0.alias, $0) })
+    }
 
     func add(alias: String) { aliases.append(alias) }
     func setFetchFails(_ fails: Bool) { fetchFails = fails }
@@ -1311,11 +1522,147 @@ private actor ControllableSourceRepository: SourceRepositoryProtocol {
     }
 
     func upsert(_ storedSource: StoredSource) async throws -> Bool { true }
-    func fetchAll() async throws -> [StoredSource] { [] }
-    func fetchEnabled() async throws -> [StoredSource] { [] }
-    func fetchEnabledForExecution() async throws -> [StoredSource] { [] }
-    func fetchSource(alias: String) async throws -> StoredSource? { nil }
-    func resolveExecutionSource(alias: String) async throws -> StoredSource? { nil }
+    func fetchAll() async throws -> [StoredSource] { Array(storedByAlias.values) }
+    func fetchEnabled() async throws -> [StoredSource] { Array(storedByAlias.values) }
+    func fetchEnabledForExecution() async throws -> [StoredSource] { Array(storedByAlias.values) }
+    func fetchSource(alias: String) async throws -> StoredSource? { storedByAlias[alias] }
+    func resolveExecutionSource(alias: String) async throws -> StoredSource? { storedByAlias[alias] }
     func disableSource(_ alias: String) async throws {}
     func deleteSource(_ alias: String) async throws {}
+}
+
+/// 可控门控详情执行器：精确模拟取消后的老任务延迟退出，统计真实并发上限与同源重入。
+private actor GatedEnrichmentDetailRunner: SourceActionRunning {
+    struct AuditSnapshot: Sendable {
+        let maxConcurrency: Int
+        let sameSourceOverlap: Bool
+        let startedCounts: [String: Int]
+    }
+
+    private struct GateKey: Hashable {
+        let url: String
+        let occurrence: Int
+    }
+
+    private var activeCount = 0
+    private var maxConcurrency = 0
+    private var activeSources: Set<String> = []
+    private var sameSourceOverlap = false
+    private var startedCounts: [String: Int] = [:]
+    private var releaseGates: [GateKey: CheckedContinuation<Void, Never>] = [:]
+    private var preReleased: Set<GateKey> = []
+    private var startWaiters: [GateKey: [CheckedContinuation<Void, Never>]] = [:]
+    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitUntilStarted(url: String, occurrence: Int) async {
+        if (startedCounts[url] ?? 0) >= occurrence { return }
+        let key = GateKey(url: url, occurrence: occurrence)
+        await withCheckedContinuation { continuation in
+            startWaiters[key, default: []].append(continuation)
+        }
+    }
+
+    func release(url: String, occurrence: Int) {
+        let key = GateKey(url: url, occurrence: occurrence)
+        if let gate = releaseGates.removeValue(forKey: key) {
+            gate.resume()
+        } else {
+            preReleased.insert(key)
+        }
+    }
+
+    func waitUntilIdle() async {
+        if activeCount == 0 { return }
+        await withCheckedContinuation { continuation in
+            idleWaiters.append(continuation)
+        }
+    }
+
+    func startedCount(for url: String) -> Int {
+        startedCounts[url] ?? 0
+    }
+
+    func auditSnapshot() -> AuditSnapshot {
+        AuditSnapshot(
+            maxConcurrency: maxConcurrency,
+            sameSourceOverlap: sameSourceOverlap,
+            startedCounts: startedCounts
+        )
+    }
+
+    func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runBookWorld(
+        source: NormalizedBookSource,
+        category: String,
+        filterKey: String?,
+        filterValue: String?,
+        extraFilters: [String: String],
+        actionOverride: NormalizedSourceAction?,
+        pageIndex: Int
+    ) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runBookDetail(
+        source: NormalizedBookSource,
+        inputURL: String,
+        book: [String: String]
+    ) async throws -> (BookDetailModel, SourceRunReport) {
+        let occurrence = (startedCounts[inputURL] ?? 0) + 1
+        startedCounts[inputURL] = occurrence
+        activeCount += 1
+        maxConcurrency = max(maxConcurrency, activeCount)
+        if !activeSources.insert(source.alias).inserted {
+            sameSourceOverlap = true
+        }
+        let key = GateKey(url: inputURL, occurrence: occurrence)
+        if let waiters = startWaiters.removeValue(forKey: key) {
+            waiters.forEach { $0.resume() }
+        }
+        if preReleased.remove(key) == nil {
+            await withCheckedContinuation { continuation in
+                releaseGates[key] = continuation
+            }
+        }
+        activeCount -= 1
+        activeSources.remove(source.alias)
+        if activeCount == 0, !idleWaiters.isEmpty {
+            let waiters = idleWaiters
+            idleWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
+        let detail = BookDetailModel(
+            sourceID: source.alias,
+            sourceName: source.sourceName,
+            title: book["bookName"] ?? "",
+            desc: "补全简介 \(inputURL)"
+        )
+        let report = SourceRunReport(
+            sourceID: source.alias,
+            sourceName: source.sourceName,
+            actionID: "bookDetail",
+            success: true,
+            runtimeEngine: "mock",
+            requestURL: inputURL,
+            resolvedSourceAlias: source.alias,
+            message: nil,
+            elapsedMs: 1
+        )
+        return (detail, report)
+    }
+
+    func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterContent(source: NormalizedBookSource, inputURL: String, maxPageCount: Int, nextChapterURL: String?, chapterTitle: String?, book: [String: String]) async throws -> (ChapterContentModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterReviews(source: NormalizedBookSource, chapterURL: String, title: String?, nextChapterURL: String?) async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
 }

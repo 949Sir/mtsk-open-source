@@ -1108,4 +1108,31 @@ final class BookRankingEngineTests: XCTestCase {
         XCTAssertFalse(femaleRoutes.isEmpty)
         XCTAssertTrue(femaleRoutes.contains { ["古言", "言情", "现代言情", "甜宠", "快穿", "幻想言情"].contains($0.keyword) })
     }
+
+    /// 探索理由展示细粒度 21 大类（如轻小说同人），且跨源去重保留更高优先级通道归属。
+    func testExploreReasonUsesFineGrainedStandardGenreAndDedupePreservesHigherPriorityLane() {
+        var profile = UserTasteProfile()
+        profile.genreWeights = ["玄幻": 10.0]
+        profile.standardGenreWeights = [StandardGenre.xuanhuan.rawValue: 10.0]
+
+        // 同书双源：胜出源（元数据齐全）来自 .popular，另一源（缺简介）来自 .explore；
+        // 去重后胜出源必须继承 .explore 通道，且轻小说探索理由展示「换个口味 · 轻小说同人」而非旧桶「玄幻」。
+        let richPopular = makeItem(0, category: "轻小说", sourceID: "src-rich", bookName: "异界日常", author: "作者甲", desc: "完整简介")
+        let bareExplore = makeItem(1, category: "轻小说", sourceID: "src-bare", bookName: "异界日常", author: "作者甲", desc: nil)
+        let lanes: [String: RecommendationLane] = [
+            richPopular.id: .popular,
+            bareExplore.id: .explore
+        ]
+        let ranked = BookRankingEngine.rank(
+            candidates: [richPopular, bareExplore],
+            profile: profile,
+            excludedTitles: [],
+            dismissedIDs: [],
+            limit: 10,
+            lanes: lanes
+        )
+        XCTAssertEqual(ranked.count, 1)
+        XCTAssertEqual(ranked[0].item.sourceID, "src-rich")
+        XCTAssertEqual(ranked[0].reason, "换个口味 · 轻小说同人")
+    }
 }

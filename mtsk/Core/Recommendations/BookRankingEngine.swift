@@ -87,9 +87,11 @@ enum BookRankingEngine {
         )
         guard !Task.isCancelled else { return [] }
 
-        // 2. Deduplicator & Hydrator（代表源按元数据 + SourceCred 选优，去镜像算独立站点数，顺手完成一次分类与频道过滤）
+        // 2. Deduplicator & Hydrator（代表源按元数据 + SourceCred 选优，合并同书通道归属并去镜像算独立站点数）
+        let deduped = deduplicated(prefiltered, lanes: lanes, sourceCredScores: sourceCredScores)
+        let effectiveLanes = deduped.resolvedLanes
         let hydrated = hydrate(
-            deduplicated(prefiltered, sourceCredScores: sourceCredScores),
+            deduped.items,
             runtimeKinds: runtimeKinds,
             mediaFilter: mediaFilter,
             channelFilter: channelFilter,
@@ -148,11 +150,11 @@ enum BookRankingEngine {
         // 避免先做全局 `limit * 2` 截断把无口味加分的探索候选裁掉（此前导致「多换口味 50%」被压到 ~20%）。
         let diversified = applyDiversityDecay(scored, weights: weights)
         guard !Task.isCancelled else { return [] }
-        let capped = cappedPool(diversified, limit: limit, lanes: lanes)
+        let capped = cappedPool(diversified, limit: limit, lanes: effectiveLanes)
         let result: [RecommendedBook]
-        if !lanes.isEmpty {
+        if !effectiveLanes.isEmpty {
             let familiarGenres = familiarGenreSet(from: profile)
-            result = applyQuotaMix(capped, lanes: lanes, quota: quota, limit: limit, familiarGenres: familiarGenres)
+            result = applyQuotaMix(capped, lanes: effectiveLanes, quota: quota, limit: limit, familiarGenres: familiarGenres)
         } else {
             result = selectScattered(capped, limit: limit)
         }
@@ -675,8 +677,14 @@ enum BookRankingEngine {
     }
 
     /// 探索通道统一生成简洁、无重复词且不自相矛盾的理由（始终以「换个口味」开头）。
+    /// 优先展示细粒度 21 大类（如「轻小说同人」而非旧桶「玄幻」），避免常读玄幻的读者在探索位看到「换个口味 · 玄幻」。
     private static func exploreReason(for entry: RecommendedBook) -> String {
-        if let genre = trimmedNonEmptyString(entry.genre) {
+        let classified = ContentTaxonomy.classify(
+            category: entry.item.category,
+            description: entry.item.desc,
+            sourceType: entry.item.sourceType
+        )
+        if let genre = classified.genres.first?.genre.rawValue ?? trimmedNonEmptyString(entry.genre) {
             return String(localized: "换个口味 · \(genre)")
         }
         if let rank = entry.scoreBreakdown?.listRank, rank > 0 {
@@ -726,14 +734,16 @@ enum BookRankingEngine {
     }
 
     private static func isFamiliarGenre(_ entry: RecommendedBook, in familiarGenres: Set<String>) -> Bool {
-        if let rawCat = trimmedNonEmptyString(entry.item.category) {
-            let classified = ContentTaxonomy.classify(category: rawCat)
-            if let primary = classified.genres.first?.genre {
-                if familiarGenres.contains(primary.rawValue) { return true }
-                // 旧画像集合存的是 11 桶名时，核对主类所属旧桶；21 类集合不含被拆分的粗桶名。
-                if familiarGenres.contains(primary.legacyBucket) { return true }
-                return false
-            }
+        let classified = ContentTaxonomy.classify(
+            category: entry.item.category,
+            description: entry.item.desc,
+            sourceType: entry.item.sourceType
+        )
+        if let primary = classified.genres.first?.genre {
+            if familiarGenres.contains(primary.rawValue) { return true }
+            // 旧画像集合存的是 11 桶名时，核对主类所属旧桶；21 类集合不含被拆分的粗桶名。
+            if familiarGenres.contains(primary.legacyBucket) { return true }
+            return false
         }
         if let genre = trimmedNonEmptyString(entry.genre) {
             if familiarGenres.contains(genre) { return true }
@@ -773,16 +783,18 @@ enum BookRankingEngine {
 
     // MARK: - 同书跨源去重
 
-    /// 同名同作者只保留一条：优先元数据完整、客观 `SourceCred` 高者，合并 origins 与缺失字段。
+    /// 同名同作者只保留一条：优先元数据完整、客观 `SourceCred` 高者，合并 origins、缺失字段与更高优先级通道归属。
     private static func deduplicated(
         _ candidates: [SearchBookItem],
+        lanes: [String: RecommendationLane] = [:],
         sourceCredScores: [String: Double] = [:]
-    ) -> [SearchBookItem] {
+    ) -> (items: [SearchBookItem], resolvedLanes: [String: RecommendationLane]) {
         var best: [String: SearchBookItem] = [:]
         var order: [String] = []
+        var resolvedLanes = lanes
         for (index, item) in candidates.enumerated() {
             // 取消检查点：返回空由 rank 的阶段检查统一转 []。
-            if index % 256 == 0, Task.isCancelled { return [] }
+            if index % 256 == 0, Task.isCancelled { return ([], [:]) }
             let key = feedbackKey(for: item)
             guard let existing = best[key] else {
                 best[key] = item
@@ -792,8 +804,24 @@ enum BookRankingEngine {
             let winner = isBetter(item, than: existing, sourceCredScores: sourceCredScores) ? item : existing
             let loser = winner.id == item.id ? existing : item
             best[key] = merging(winner, fillingFrom: loser)
+            if !lanes.isEmpty,
+               let promoted = higherPriorityLane(resolvedLanes[winner.id], resolvedLanes[loser.id]) {
+                resolvedLanes[winner.id] = promoted
+            }
         }
-        return order.compactMap { best[$0] }
+        return (order.compactMap { best[$0] }, resolvedLanes)
+    }
+
+    /// 通道归属合并优先级：`personalized > explore > popular`，供去重与 ViewModel 合并共用。
+    static func higherPriorityLane(
+        _ lhs: RecommendationLane?,
+        _ rhs: RecommendationLane?
+    ) -> RecommendationLane? {
+        guard let lhs else { return rhs }
+        guard let rhs else { return lhs }
+        if lhs == .personalized || rhs == .personalized { return .personalized }
+        if lhs == .explore || rhs == .explore { return .explore }
+        return .popular
     }
 
     private static func isBetter(
