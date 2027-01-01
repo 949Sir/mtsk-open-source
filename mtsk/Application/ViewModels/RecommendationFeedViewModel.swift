@@ -93,10 +93,16 @@ final class RecommendationFeedViewModel: ObservableObject {
                 suppressesFilterPublish = false
             }
             guard !suppressesFilterPublish else { return }
-            // 筛选变化重置分页回首屏，新结果从第一页看起；若本地池不足则按需定向补召回一次。
+            // 筛选变化重置分页回首屏，新结果从第一页看起；若主管线在跑则记录最后有效待检意图，
+            // 否则在本地排完后按需定向补召回一次。
             paging.reset()
             let targetMedia = mediaFilter
             let targetChannel = channelFilter
+            if isWorking, activeTargetedRefillScopeKey == nil {
+                pendingPostPipelineDeficitCheck = (targetMedia != .all || targetChannel != .all)
+                    ? .filter(media: targetMedia, channel: targetChannel)
+                    : nil
+            }
             publishFeed { [weak self] in
                 self?.triggerFilterDeficitRefillIfNeeded(media: targetMedia, channel: targetChannel)
             }
@@ -109,6 +115,11 @@ final class RecommendationFeedViewModel: ObservableObject {
             paging.reset()
             let targetMedia = mediaFilter
             let targetChannel = channelFilter
+            if isWorking, activeTargetedRefillScopeKey == nil {
+                pendingPostPipelineDeficitCheck = (targetMedia != .all || targetChannel != .all)
+                    ? .filter(media: targetMedia, channel: targetChannel)
+                    : nil
+            }
             publishFeed { [weak self] in
                 self?.triggerFilterDeficitRefillIfNeeded(media: targetMedia, channel: targetChannel)
             }
@@ -122,6 +133,9 @@ final class RecommendationFeedViewModel: ObservableObject {
             guard !suppressesFilterPublish else { return }
             paging.reset()
             let preset = explorationPreset
+            if isWorking, activeTargetedRefillScopeKey == nil {
+                pendingPostPipelineDeficitCheck = .preset(preset)
+            }
             publishFeed { [weak self] in
                 self?.triggerPresetDeficitRefillIfNeeded(preset: preset)
             }
@@ -225,6 +239,13 @@ final class RecommendationFeedViewModel: ObservableObject {
     private var refilledScopesThisSession: Set<String> = []
     /// 当前正在运行的定向补召回范围键（非 nil 表示 `activeTask` 是定向补召回而非主管线，切新筛选时可直接替换）。
     private var activeTargetedRefillScopeKey: String?
+    /// 主管线运行期间用户切换筛选或探索档位时暂存的最后有效待检意图：
+    /// 不抢占主管线，待同一代次主管线正常收尾（非取消、非离页、非新重载）后以最终 `feed` 复判一次。
+    private enum PendingPostPipelineDeficitCheck: Equatable {
+        case filter(media: RecommendationMediaFilter, channel: RecommendationChannelFilter)
+        case preset(RecommendationExplorationPreset)
+    }
+    private var pendingPostPipelineDeficitCheck: PendingPostPipelineDeficitCheck?
     /// 快照期后台自动补刷抑制流式中间发布：等全路收齐一次性原子更新，不打断当前阅读视口。
     private var suppressesStreamingPublish = false
 
@@ -317,9 +338,10 @@ final class RecommendationFeedViewModel: ObservableObject {
     /// 空闲预取管线受其门控（Wi-Fi/间隔）不在此取消。已展示 feed 保留，
     /// 返回时 onAppear 按新鲜期决定是否补刷。
     func pageDidDisappear() {
-        // 离页前立刻刷出缓冲中的曝光批次与已补全快照，并取消在途的视口预览补全请求。
+        // 离页前立刻刷出缓冲中的曝光批次与已补全快照，并取消在途的视口预览补全请求与待决补召回意图。
         flushPendingExposures()
         cancelMetadataEnrichments(flushSnapshot: true)
+        pendingPostPipelineDeficitCheck = nil
         // 新鲜校验未完成就离页：取消校验，返回时重新校验，不在后台补刷。
         freshnessValidationTask?.cancel()
         freshnessValidationTask = nil
@@ -563,6 +585,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         attemptedEnrichmentIDs.removeAll()
         sessionSeenKeys.removeAll()
         refilledScopesThisSession.removeAll()
+        pendingPostPipelineDeficitCheck = nil
         exposedKeysThisSession = []
         rankingRanks = [:]
         pendingDetailSession = nil
@@ -774,7 +797,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         while inFlightEnrichments.count < Self.maxConcurrentMetadataEnrichments {
             // LIFO：优先补全用户当前停留在屏幕上的最新条目；真实在途（含未退出的取消老任务）的同源与同 ID 均不重入。
             guard let queueIndex = pendingEnrichmentQueue.lastIndex(where: { queued in
-                !inFlightEnrichments.values.contains { $0.sourceID == queued.sourceID || $0.itemID == queued.itemID }
+                !inFlightEnrichments.values.contains { $0.sourceID == queued.sourceID || $0.itemID == queued.id }
             }) else {
                 return
             }
@@ -1015,10 +1038,15 @@ final class RecommendationFeedViewModel: ObservableObject {
     private static let minFilteredFeedCountBeforeRefill = 12
 
     private func triggerPresetDeficitRefillIfNeeded(preset: RecommendationExplorationPreset) {
-        guard !isWorking,
-              explorationPreset == preset,
+        guard explorationPreset == preset,
               mediaFilter == .all || mediaFilter == .text,
               channelFilter == .all else { return }
+        if isWorking {
+            if activeTargetedRefillScopeKey == nil {
+                pendingPostPipelineDeficitCheck = .preset(preset)
+            }
+            return
+        }
         let targetBase = max(feed.count, 20)
         let cappedBase = Double(min(60, targetBase))
         let neededExplore = Int((cappedBase * preset.quota.explore).rounded(.up))
@@ -1048,13 +1076,26 @@ final class RecommendationFeedViewModel: ObservableObject {
     ) {
         guard mediaFilter == media, channelFilter == channel else { return }
         guard media != .all || channel != .all else { return }
+        // 主管线运行中不抢占，暂存最后有效意图待主管线正常收尾复判；
+        // 若是旧筛选的定向补召回在跑，允许切新筛选直接替换之。
+        if isWorking, activeTargetedRefillScopeKey == nil {
+            pendingPostPipelineDeficitCheck = .filter(media: media, channel: channel)
+            return
+        }
         guard feed.count < Self.minFilteredFeedCountBeforeRefill else { return }
-        // 主管线运行中不抢占；但若是旧筛选的定向补召回在跑，允许切新筛选直接替换之。
-        if isWorking, activeTargetedRefillScopeKey == nil { return }
         let scopeKey = "filter:\(media.rawValue):\(channel.rawValue)"
         guard activeTargetedRefillScopeKey != scopeKey,
               !refilledScopesThisSession.contains(scopeKey) else { return }
         startTargetedRefill(scopeKey: scopeKey, mediaFilter: media, channelFilter: channel)
+    }
+
+    private func performPendingPostPipelineDeficitCheck(_ check: PendingPostPipelineDeficitCheck) {
+        switch check {
+        case .filter(let media, let channel):
+            triggerFilterDeficitRefillIfNeeded(media: media, channel: channel)
+        case .preset(let preset):
+            triggerPresetDeficitRefillIfNeeded(preset: preset)
+        }
     }
 
     private func startTargetedRefill(
@@ -1064,6 +1105,7 @@ final class RecommendationFeedViewModel: ObservableObject {
     ) {
         pipelineOrigin = .page
         activeTargetedRefillScopeKey = scopeKey
+        pendingPostPipelineDeficitCheck = nil
         cancelMetadataEnrichments(flushSnapshot: false)
         pendingPublishTask?.cancel()
         pendingPublishTask = nil
@@ -1215,6 +1257,7 @@ final class RecommendationFeedViewModel: ObservableObject {
     private func reload(advanceKeyword: Bool, origin: PipelineOrigin = .page, isUserInitiated: Bool = false) {
         pipelineOrigin = origin
         activeTargetedRefillScopeKey = nil
+        pendingPostPipelineDeficitCheck = nil
         // 换一批/刷新/授权变化都回到首屏分页；流式发布本身不重置已放行页数。
         paging.reset()
         flushPendingExposures()
@@ -1248,6 +1291,7 @@ final class RecommendationFeedViewModel: ObservableObject {
                 isWorking = false
                 statusText = ""
                 suppressesStreamingPublish = false
+                pendingPostPipelineDeficitCheck = nil
                 activeTask = nil
             }
         }
@@ -1446,6 +1490,22 @@ final class RecommendationFeedViewModel: ObservableObject {
             lastPipelineCompletedAt = Date()
         } else {
             lastPipelineCompletedAt = nil
+        }
+
+        // 若主管线运行期间用户切换了筛选或探索档位，先确保最终 feed 已按最新条件发布，
+        // 释放本代次运行态后复判一次缺池（已充足不补；缺池恰好补一次；离页或新重载代次不触发）。
+        if pendingPostPipelineDeficitCheck != nil {
+            await publishFeedAndWait()
+            guard id == runID, !Task.isCancelled else { return }
+        }
+        let pendingCheck = pendingPostPipelineDeficitCheck
+        pendingPostPipelineDeficitCheck = nil
+        if let pendingCheck, id == runID, !Task.isCancelled {
+            isWorking = false
+            statusText = ""
+            suppressesStreamingPublish = false
+            activeTask = nil
+            performPendingPostPipelineDeficitCheck(pendingCheck)
         }
     }
 

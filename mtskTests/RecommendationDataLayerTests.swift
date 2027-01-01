@@ -1355,7 +1355,223 @@ final class RecommendationDataLayerTests: XCTestCase {
         XCTAssertEqual(snapshot.startedCounts[sameIDEntry.item.detailUrl], 2)
     }
 
-    private static func makeEnrichmentTestSource(alias: String) -> StoredSource {
+    @MainActor
+    func testPostPipelinePendingFilterDeficitRefillRunsOnceOnlyWhenStillDeficientAndSkipsCancelled() async throws {
+        let savedEnabled = BookRecommendationPreference.isEnabled
+        let savedConsent = BookRecommendationPreference.hasSeenConsent
+        let savedProfileVersion = BookRecommendationPreference.profileVersion
+        defer {
+            BookRecommendationPreference.isEnabled = savedEnabled
+            BookRecommendationPreference.hasSeenConsent = savedConsent
+            BookRecommendationPreference.profileVersion = savedProfileVersion
+        }
+        BookRecommendationPreference.isEnabled = false
+        BookRecommendationPreference.hasSeenConsent = true
+
+        func makeItems(sourceID: String, sourceType: String, prefix: String, count: Int) -> [SearchBookItem] {
+            (0..<count).map { index in
+                SearchBookItem(
+                    sourceID: sourceID,
+                    sourceName: sourceID,
+                    sourceType: sourceType,
+                    weight: 10,
+                    bookName: "\(prefix)\(index)",
+                    author: "作者\(index)",
+                    detailUrl: "https://\(sourceID).example/\(prefix)-\(index)",
+                    url: nil,
+                    cover: "https://\(sourceID).example/cover-\(index).jpg",
+                    desc: "完整简介 \(prefix)\(index)",
+                    category: "玄幻",
+                    status: "连载",
+                    lastChapterTitle: nil,
+                    wordCount: nil,
+                    origins: [sourceID]
+                )
+            }
+        }
+
+        func makeViewModel(
+            textAlias: String,
+            audioAlias: String,
+            runner: GatedSearchRecommendationRunner
+        ) throws -> (RecommendationFeedViewModel, URL, String) {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let suite = "RecommendationPendingRefill.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            let textSource = Self.makeEnrichmentTestSource(alias: textAlias, sourceType: "text")
+            let audioSource = Self.makeEnrichmentTestSource(alias: audioAlias, sourceType: "audio")
+            let repo = ControllableSourceRepository(
+                aliases: [textAlias, audioAlias],
+                storedSources: [textSource, audioSource]
+            )
+            let searchUseCase = SearchBooksUseCase(
+                environment: .current,
+                sourceRepository: repo,
+                runner: runner,
+                deduplicator: SearchResultDeduplicator(),
+                userDefaults: defaults,
+                healthStore: SourceSearchHealthStore(defaults: defaults),
+                mirrorStore: SourceMirrorStore(defaults: defaults),
+                recommendationResultCache: RecommendationSearchResultCache(ttl: 0, negativeTTL: 0)
+            )
+            let vm = RecommendationFeedViewModel(
+                searchBooksUseCase: searchUseCase,
+                fetchSearchHistoryUseCase: FetchSearchHistoryUseCase(defaults: defaults),
+                readingStatsRepository: EmptyRecommendationReadingStatsRepo(),
+                logger: AppLogger(persistentDirectory: root),
+                sourceRepository: repo,
+                progressRepository: ScriptedRecommendationProgressRepo(),
+                localBookLibrary: LocalBookLibrary(rootURL: root)
+            )
+            return (vm, root, suite)
+        }
+
+        func waitUntil(timeoutMs: Int = 3_000, condition: @MainActor () -> Bool) async -> Bool {
+            let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+            while Date() < deadline {
+                if condition() { return true }
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            }
+            return condition()
+        }
+
+        let tag = UUID().uuidString.prefix(6)
+
+        // 1. 延迟主管线期间切「听书」，主召回仅返回文字书（听书 0 条）→ 收尾后恰好补一次听书定向召回，无循环重试。
+        do {
+            let textAlias = "pending-text-1-\(tag)"
+            let audioAlias = "pending-audio-1-\(tag)"
+            let runner = GatedSearchRecommendationRunner(
+                gatedAlias: textAlias,
+                textItems: makeItems(sourceID: textAlias, sourceType: "text", prefix: "文字", count: 15),
+                audioItems: []
+            )
+            let (vm, root, suite) = try makeViewModel(textAlias: textAlias, audioAlias: audioAlias, runner: runner)
+            defer {
+                vm.pageDidDisappear()
+                try? FileManager.default.removeItem(at: root)
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            }
+
+            vm.refresh()
+            await runner.waitUntilCounts(text: 3, audio: 3)
+            vm.mediaFilter = .audio
+            XCTAssertTrue(vm.isWorking, "切筛选不得抢占正在运行的主管线")
+
+            // 全部 3 路主召回的听书源已返回空；放行主管线后应自动触发且恰好触发一次听书定向补召回（2 路）。
+            await runner.setAudioItems(makeItems(sourceID: audioAlias, sourceType: "audio", prefix: "听书", count: 15))
+            await runner.releaseGate()
+
+            let filled = await waitUntil { !vm.isWorking && vm.feed.count >= 12 }
+            XCTAssertTrue(filled, "主管线收尾后应自动触发听书定向补召回并补满结果")
+            let audioCallsAfterRefill = await runner.callCount(for: audioAlias)
+            let textCallsAfterRefill = await runner.callCount(for: textAlias)
+            XCTAssertEqual(audioCallsAfterRefill, 5, "3 路主召回 + 恰好 1 次听书定向补召回（2 路）= 5 次")
+            XCTAssertEqual(textCallsAfterRefill, 3, "听书定向补召回不得再打文字源")
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let audioCallsSettled = await runner.callCount(for: audioAlias)
+            let textCallsSettled = await runner.callCount(for: textAlias)
+            XCTAssertEqual(audioCallsSettled, audioCallsAfterRefill, "补召回完成后不得循环重试")
+            XCTAssertEqual(textCallsSettled, textCallsAfterRefill)
+        }
+
+        // 2. 延迟主管线期间切「听书」，但主召回本身已返回充足听书（≥12 本）→ 收尾复判已充足，不额外补召回。
+        do {
+            let textAlias = "pending-text-2-\(tag)"
+            let audioAlias = "pending-audio-2-\(tag)"
+            let runner = GatedSearchRecommendationRunner(
+                gatedAlias: textAlias,
+                textItems: makeItems(sourceID: textAlias, sourceType: "text", prefix: "文字B", count: 15),
+                audioItems: makeItems(sourceID: audioAlias, sourceType: "audio", prefix: "听书B", count: 15)
+            )
+            let (vm, root, suite) = try makeViewModel(textAlias: textAlias, audioAlias: audioAlias, runner: runner)
+            defer {
+                vm.pageDidDisappear()
+                try? FileManager.default.removeItem(at: root)
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            }
+
+            vm.refresh()
+            await runner.waitUntilCounts(text: 3, audio: 3)
+            vm.mediaFilter = .audio
+            await runner.releaseGate()
+
+            let finished = await waitUntil { !vm.isWorking && vm.feed.count >= 12 }
+            XCTAssertTrue(finished)
+            let audioCallsAtFinish = await runner.callCount(for: audioAlias)
+            let textCallsAtFinish = await runner.callCount(for: textAlias)
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let audioCallsLater = await runner.callCount(for: audioAlias)
+            XCTAssertEqual(audioCallsLater, 3, "主召回已充足时不得启动额外定向补召回")
+            XCTAssertEqual(audioCallsAtFinish, textCallsAtFinish)
+        }
+
+        // 3. 延迟主管线期间切「听书」后离页（pageDidDisappear）→ 旧代次被取消且清空待决意图，放行后不得启动补召回。
+        do {
+            let textAlias = "pending-text-3-\(tag)"
+            let audioAlias = "pending-audio-3-\(tag)"
+            let runner = GatedSearchRecommendationRunner(
+                gatedAlias: textAlias,
+                textItems: makeItems(sourceID: textAlias, sourceType: "text", prefix: "文字C", count: 15),
+                audioItems: []
+            )
+            let (vm, root, suite) = try makeViewModel(textAlias: textAlias, audioAlias: audioAlias, runner: runner)
+            defer {
+                vm.pageDidDisappear()
+                try? FileManager.default.removeItem(at: root)
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            }
+
+            vm.refresh()
+            await runner.waitUntilCounts(text: 3, audio: 3)
+            vm.mediaFilter = .audio
+            vm.pageDidDisappear()
+            await runner.setAudioItems(makeItems(sourceID: audioAlias, sourceType: "audio", prefix: "听书C", count: 15))
+            await runner.releaseGate()
+
+            let stopped = await waitUntil { !vm.isWorking }
+            XCTAssertTrue(stopped)
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let audioCallsAfterLeave = await runner.callCount(for: audioAlias)
+            XCTAssertEqual(audioCallsAfterLeave, 3, "离页取消后的旧代次不得在放行后启动听书补召回")
+            XCTAssertTrue(vm.feed.isEmpty)
+        }
+
+        // 4. 延迟主管线期间切「听书」后触发新重载（refresh）→ 旧代次被取代且清掉旧待决意图，放行后不得补召回。
+        do {
+            let textAlias = "pending-text-4-\(tag)"
+            let audioAlias = "pending-audio-4-\(tag)"
+            let runner = GatedSearchRecommendationRunner(
+                gatedAlias: textAlias,
+                textItems: makeItems(sourceID: textAlias, sourceType: "text", prefix: "文字D", count: 15),
+                audioItems: []
+            )
+            let (vm, root, suite) = try makeViewModel(textAlias: textAlias, audioAlias: audioAlias, runner: runner)
+            defer {
+                vm.pageDidDisappear()
+                try? FileManager.default.removeItem(at: root)
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            }
+
+            vm.refresh()
+            await runner.waitUntilCounts(text: 3, audio: 3)
+            vm.mediaFilter = .audio
+            vm.refresh()
+            await runner.releaseGate()
+            await runner.waitUntilCounts(text: 6, audio: 6)
+
+            let settled = await waitUntil { !vm.isWorking }
+            XCTAssertTrue(settled)
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let audioCalls = await runner.callCount(for: audioAlias)
+            let textCalls = await runner.callCount(for: textAlias)
+            XCTAssertEqual(audioCalls, 6, "被新重载取代的旧代次不得触发额外听书补召回")
+            XCTAssertEqual(textCalls, 6)
+        }
+    }
+
+    private static func makeEnrichmentTestSource(alias: String, sourceType: String = "text") -> StoredSource {
         let detailAction = SourceAction(
             actionID: "bookDetail", parserID: "Legado", host: nil, httpHeaders: nil, validConfig: nil,
             responseFormatType: "html", responseDecryptType: nil, jsParser: nil, requestInfo: "",
@@ -1371,13 +1587,13 @@ final class RecommendationDataLayerTests: XCTestCase {
             content: nil, nextPageUrl: nil, moreKeys: [:]
         )
         let bookSource = BookSource(
-            sourceName: alias, sourceUrl: "https://\(alias).example.test", sourceGroup: nil, sourceType: "text",
+            sourceName: alias, sourceUrl: "https://\(alias).example.test", sourceGroup: nil, sourceType: sourceType,
             enable: 1, weight: "0", miniAppVersion: nil, lastModifyTime: nil, httpHeaders: nil,
             searchBook: detailAction, bookDetail: detailAction, chapterList: detailAction,
             chapterContent: detailAction, bookWorld: nil, legadoSource: nil, loginUrl: nil
         )
         let normalized = NormalizedBookSource(
-            alias: alias, sourceName: alias, sourceUrl: "https://\(alias).example.test", sourceType: "text",
+            alias: alias, sourceName: alias, sourceUrl: "https://\(alias).example.test", sourceType: sourceType,
             isEnabled: true, weight: 0, miniAppVersion: nil, lastModifyTime: nil, httpHeaders: [:],
             searchBook: normalizedDetail, bookDetail: normalizedDetail, chapterList: normalizedDetail,
             chapterContent: normalizedDetail, bookWorld: [:], ruleEngine: "legado", legadoSource: nil
@@ -1495,6 +1711,119 @@ private struct NoOpRecommendationRunner: SourceActionRunning {
     }
 }
 
+/// 可控门控搜索执行器：挂起指定源模拟延迟主召回，用于测试主管线运行中快速切筛选后的收尾复判。
+private actor GatedSearchRecommendationRunner: SourceActionRunning {
+    private let gatedAlias: String
+    private var textItems: [SearchBookItem]
+    private var audioItems: [SearchBookItem]
+    private var gateReleased = false
+    private var gateContinuations: [CheckedContinuation<Void, Never>] = []
+    private var callsByAlias: [String: Int] = [:]
+    private var completedAudioCalls = 0
+    private var countWaiters: [(text: Int, audio: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    init(gatedAlias: String, textItems: [SearchBookItem], audioItems: [SearchBookItem]) {
+        self.gatedAlias = gatedAlias
+        self.textItems = textItems
+        self.audioItems = audioItems
+    }
+
+    func setAudioItems(_ items: [SearchBookItem]) {
+        audioItems = items
+    }
+
+    func waitUntilCounts(text: Int, audio: Int) async {
+        if (callsByAlias[gatedAlias] ?? 0) >= text, completedAudioCalls >= audio { return }
+        await withCheckedContinuation { continuation in
+            countWaiters.append((text: text, audio: audio, continuation: continuation))
+        }
+    }
+
+    private func notifyCountWaiters() {
+        let textCount = callsByAlias[gatedAlias] ?? 0
+        var remaining: [(text: Int, audio: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in countWaiters {
+            if textCount >= waiter.text && completedAudioCalls >= waiter.audio {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        countWaiters = remaining
+    }
+
+    func releaseGate() {
+        gateReleased = true
+        let continuations = gateContinuations
+        gateContinuations.removeAll()
+        continuations.forEach { $0.resume() }
+    }
+
+    func callCount(for alias: String) -> Int {
+        callsByAlias[alias] ?? 0
+    }
+
+    func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
+        callsByAlias[source.alias, default: 0] += 1
+        if source.alias == gatedAlias, !gateReleased {
+            notifyCountWaiters()
+            await withCheckedContinuation { continuation in
+                if gateReleased {
+                    continuation.resume()
+                } else {
+                    gateContinuations.append(continuation)
+                }
+            }
+        }
+        let isAudio = source.sourceType.lowercased() == "audio"
+        let items = isAudio ? audioItems : textItems
+        if isAudio {
+            completedAudioCalls += 1
+            notifyCountWaiters()
+        }
+        let report = SourceRunReport(
+            sourceID: source.alias,
+            sourceName: source.sourceName,
+            actionID: "searchBook",
+            success: true,
+            runtimeEngine: "mock",
+            requestURL: "https://\(source.alias).example/search?q=\(keyword)",
+            resolvedSourceAlias: source.alias,
+            message: nil,
+            elapsedMs: 1
+        )
+        return (items, report)
+    }
+
+    func runBookWorld(
+        source: NormalizedBookSource,
+        category: String,
+        filterKey: String?,
+        filterValue: String?,
+        extraFilters: [String: String],
+        actionOverride: NormalizedSourceAction?,
+        pageIndex: Int
+    ) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runBookDetail(source: NormalizedBookSource, inputURL: String, book: [String: String]) async throws -> (BookDetailModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterContent(source: NormalizedBookSource, inputURL: String, maxPageCount: Int, nextChapterURL: String?, chapterTitle: String?, book: [String: String]) async throws -> (ChapterContentModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterReviews(source: NormalizedBookSource, chapterURL: String, title: String?, nextChapterURL: String?) async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+}
+
 /// 可控书源仓库替身：测试中途增源/模拟读取失败，复现召回期间源集变化与按源解析详情补全。
 private actor ControllableSourceRepository: SourceRepositoryProtocol {
     private var aliases: [String]
@@ -1515,7 +1844,8 @@ private actor ControllableSourceRepository: SourceRepositoryProtocol {
             SearchSourceCandidate(
                 rowID: alias, alias: alias, name: alias,
                 bookSourceUrl: "https://\(alias).example.test", group: nil,
-                sourceType: "text", weight: 0, usesWebViewForSearch: false,
+                sourceType: storedByAlias[alias]?.normalized.sourceType ?? "text",
+                weight: 0, usesWebViewForSearch: false,
                 searchActionID: "searchBook", ruleEngine: nil
             )
         }
@@ -1652,6 +1982,119 @@ private actor GatedEnrichmentDetailRunner: SourceActionRunning {
             elapsedMs: 1
         )
         return (detail, report)
+    }
+
+    func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterContent(source: NormalizedBookSource, inputURL: String, maxPageCount: Int, nextChapterURL: String?, chapterTitle: String?, book: [String: String]) async throws -> (ChapterContentModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterReviews(source: NormalizedBookSource, chapterURL: String, title: String?, nextChapterURL: String?) async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+}
+
+/// 可控门控搜索执行器：挂起指定源模拟延迟主召回，用于测试主管线运行中快速切筛选后的收尾复判。
+private actor GatedSearchRecommendationRunner: SourceActionRunning {
+    private let gatedAlias: String
+    private var textItems: [SearchBookItem]
+    private var audioItems: [SearchBookItem]
+    private var gateReleased = false
+    private var gateContinuations: [CheckedContinuation<Void, Never>] = []
+    private var callsByAlias: [String: Int] = [:]
+    private var completedAudioCalls = 0
+    private var countWaiters: [(text: Int, audio: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    init(gatedAlias: String, textItems: [SearchBookItem], audioItems: [SearchBookItem]) {
+        self.gatedAlias = gatedAlias
+        self.textItems = textItems
+        self.audioItems = audioItems
+    }
+
+    func setAudioItems(_ items: [SearchBookItem]) {
+        audioItems = items
+    }
+
+    func waitUntilCounts(text: Int, audio: Int) async {
+        if (callsByAlias[gatedAlias] ?? 0) >= text, completedAudioCalls >= audio { return }
+        await withCheckedContinuation { continuation in
+            countWaiters.append((text: text, audio: audio, continuation: continuation))
+        }
+    }
+
+    private func notifyCountWaiters() {
+        let textCount = callsByAlias[gatedAlias] ?? 0
+        var remaining: [(text: Int, audio: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in countWaiters {
+            if textCount >= waiter.text && completedAudioCalls >= waiter.audio {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        countWaiters = remaining
+    }
+
+    func releaseGate() {
+        gateReleased = true
+        let continuations = gateContinuations
+        gateContinuations.removeAll()
+        continuations.forEach { $0.resume() }
+    }
+
+    func callCount(for alias: String) -> Int {
+        callsByAlias[alias] ?? 0
+    }
+
+    func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
+        callsByAlias[source.alias, default: 0] += 1
+        if source.alias == gatedAlias, !gateReleased {
+            notifyCountWaiters()
+            await withCheckedContinuation { continuation in
+                if gateReleased {
+                    continuation.resume()
+                } else {
+                    gateContinuations.append(continuation)
+                }
+            }
+        }
+        let isAudio = source.sourceType.lowercased() == "audio"
+        let items = isAudio ? audioItems : textItems
+        if isAudio {
+            completedAudioCalls += 1
+            notifyCountWaiters()
+        }
+        let report = SourceRunReport(
+            sourceID: source.alias,
+            sourceName: source.sourceName,
+            actionID: "searchBook",
+            success: true,
+            runtimeEngine: "mock",
+            requestURL: "https://\(source.alias).example/search?q=\(keyword)",
+            resolvedSourceAlias: source.alias,
+            message: nil,
+            elapsedMs: 1
+        )
+        return (items, report)
+    }
+
+    func runBookWorld(
+        source: NormalizedBookSource,
+        category: String,
+        filterKey: String?,
+        filterValue: String?,
+        extraFilters: [String: String],
+        actionOverride: NormalizedSourceAction?,
+        pageIndex: Int
+    ) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runBookDetail(source: NormalizedBookSource, inputURL: String, book: [String: String]) async throws -> (BookDetailModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
     }
 
     func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
