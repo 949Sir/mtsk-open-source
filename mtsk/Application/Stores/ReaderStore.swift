@@ -285,8 +285,12 @@ private struct ReaderChapterContentSlot {
     let displayText: String
 
     func matches(_ chapter: ChapterItem) -> Bool {
+        // 归一化 URL 相同不等于同一章：目录里可能存在 URL 仅差尾斜杠、但 ChapterItem.id
+        // 不同的两章，归一化匹配会把前一章的内容槽误用到后一章；仅在原始 URL 完全一致
+        // （例如目录刷新导致 bookUrl 变化、id 变化但 URL 未变）时才允许 URL 回退匹配。
         content.sourceID == chapter.sourceID
-            && (chapterID == chapter.id || chapterURLMatches(chapterURL, chapter.url))
+            && (chapterID == chapter.id
+                || (chapterURL == chapter.url && chapterURLMatches(chapterURL, chapter.url)))
     }
 }
 
