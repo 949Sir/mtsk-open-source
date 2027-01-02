@@ -30,7 +30,12 @@ struct LocalPDFPageRendererTests {
             drawing.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
             drawing.fill(CGRect(x: 55, y: 140, width: 190, height: 120))
         }
-        let document = try #require(PDFDocument(data: bytes))
+        // 部分 PDFKit 版本直接重写已有文档会丢掉新增目录。用原始页面构造独立的带目录文件。
+        let pages = try #require(PDFDocument(data: bytes))
+        let document = PDFDocument()
+        for index in 0..<pages.pageCount {
+            document.insert(try #require(pages.page(at: index)), at: index)
+        }
         let second = try #require(document.page(at: 1))
         second.rotation = 90
         let outline = PDFOutline()
@@ -40,6 +45,9 @@ struct LocalPDFPageRendererTests {
         outline.insertChild(entry, at: 0)
         document.outlineRoot = outline
         try #require(document.write(to: url))
+        let saved = try #require(PDFDocument(url: url))
+        #expect(saved.outlineRoot?.child(at: 0)?.label == "正文")
+        #expect(saved.page(at: 1)?.rotation == 90)
 
         let renderer = LocalPDFPageRenderer(url: url)
         let count = try await renderer.pageCount()

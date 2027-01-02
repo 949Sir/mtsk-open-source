@@ -544,41 +544,20 @@ final class BookDetailViewModel: ObservableObject {
         do {
             let seed = await buildReaderSeed(for: detail)
             let updatedAt = Date()
-            // Promote an existing (possibly transient) progress row: keep its
-            // saved chapter, offset, and locator, only flipping the shelf flag.
-            // Writing zeros here would silently reset the user's position.
-            let existing: ReadingProgressEntry?
-            if let currentProgress {
-                existing = currentProgress
-            } else {
-                existing = try? await progressRepository.fetch(bookID: bookID)
-            }
-            let initialChapter: ChapterItem
-            let initialOffset: Double
-            let initialLocator: ReaderLocator?
-            if let existing {
-                initialChapter = ChapterItem(
-                    sourceID: detail.sourceID,
-                    title: existing.chapterTitle,
-                    url: existing.chapterURL,
-                    index: existing.locator?.chapterIndex ?? 0
-                )
-                initialOffset = existing.offset
-                initialLocator = existing.locator
-            } else {
-                initialChapter = bookshelfInitialChapter(from: seed.chapter, detail: detail)
-                initialOffset = 0
-                initialLocator = ReaderLocator.legacy(
-                    bookID: bookID,
-                    sourceID: detail.sourceID,
-                    chapterID: initialChapter.id,
-                    chapterURL: initialChapter.url,
-                    chapterTitle: initialChapter.title,
-                    chapterIndex: initialChapter.index,
-                    offset: 0,
-                    updatedAt: updatedAt
-                )
-            }
+            // 封面缓存等耗时 I/O 在事务外完成；真正的阅读位置合并与入架标志翻转由
+            // progressRepository.promoteToBookshelf 在单事务内回读库内最新行后原子提交，
+            // 避免详情页异步缓存封面期间试读写入的新章节/偏移被旧快照覆盖。
+            let initialChapter = bookshelfInitialChapter(from: seed.chapter, detail: detail)
+            let initialLocator = ReaderLocator.legacy(
+                bookID: bookID,
+                sourceID: detail.sourceID,
+                chapterID: initialChapter.id,
+                chapterURL: initialChapter.url,
+                chapterTitle: initialChapter.title,
+                chapterIndex: initialChapter.index,
+                offset: 0,
+                updatedAt: updatedAt
+            )
             let entry = try await saveReadingProgressUseCase.buildEntry(
                 bookID: bookID,
                 bookTitle: detail.displayTitle,
@@ -586,21 +565,38 @@ final class BookDetailViewModel: ObservableObject {
                 coverURL: detail.cover,
                 chapterURL: initialChapter.url,
                 chapterTitle: initialChapter.title,
-                offset: initialOffset,
+                offset: 0,
                 locator: initialLocator,
                 isInBookshelf: true,
                 updatedAt: updatedAt,
                 shouldCacheCover: true
             )
+            let promotionSeed = BookshelfPromotionSeed(
+                bookID: bookID,
+                bookTitle: entry.bookTitle,
+                author: entry.author,
+                coverURL: entry.coverURL,
+                coverLocalPath: entry.coverLocalPath,
+                initialChapterURL: initialChapter.url,
+                initialChapterTitle: initialChapter.title,
+                initialOffset: 0,
+                initialLocator: initialLocator,
+                requestedAt: updatedAt
+            )
+            let groupIntent: BookshelfGroupIntent
             switch destination {
             case .custom(let groupID):
-                try await progressRepository.saveToBookshelf(entry, groupID: groupID)
+                groupIntent = .custom(groupID)
             case .primary:
-                try await progressRepository.saveToBookshelf(entry, groupID: nil)
+                groupIntent = .primary
             case nil:
-                try await progressRepository.save(entry)
-                try await ensureBookExtraExists()
+                groupIntent = .inheritActiveOnFirstAdd(nil)
             }
+            _ = try await progressRepository.promoteToBookshelf(
+                promotionSeed,
+                groupIntent: groupIntent,
+                ensureBookExtra: true
+            )
             await checkBookshelfStatus()
             await persistCachedDetailSnapshot(detail)
             postBookshelfDidChange(.bookUpserted(bookID: bookID))
@@ -1201,14 +1197,6 @@ final class BookDetailViewModel: ObservableObject {
         }
     }
 
-    private func ensureBookExtraExists() async throws {
-        if try await bookExtraRepository.fetch(bookID: bookID) == nil {
-            try await bookExtraRepository.update(bookID: bookID) { current in
-                if current.lastCheckTime == Date(timeIntervalSince1970: 0) { current.lastCheckTime = Date() }
-            }
-        }
-    }
-
     private func postBookshelfDidChange(_ event: BookshelfChangeEvent) {
         BookshelfChangeEvent.post(event)
     }
@@ -1261,22 +1249,14 @@ final class BookDetailViewModel: ObservableObject {
                 forceRefresh: forceRefresh,
                 onProgress: { [weak self] progress in
                     guard let self, self.sourceSearchID == searchID else { return }
-                    let filteredCandidates = progress.candidates.filter { !self.sessionDisabledSourceIDs.contains($0.sourceID) }
-                    let filteredUnmatched = progress.unmatchedSources.filter { !self.sessionDisabledSourceIDs.contains($0.sourceID) }
-                    let filteredProgress = CandidateSearchProgress(
-                        candidates: filteredCandidates,
-                        completedSources: progress.completedSources,
-                        failedSources: progress.failedSources,
-                        snapshotDate: progress.snapshotDate,
-                        unmatchedSources: filteredUnmatched
-                    )
-                    if !perfFirstLogged, !filteredCandidates.isEmpty {
+                    let filteredProgress = progress.filtering(disabledSourceIDs: self.sessionDisabledSourceIDs)
+                    if !perfFirstLogged, !filteredProgress.candidates.isEmpty {
                         perfFirstLogged = true
                         PerfTrace.mark("switch.first", "ms=\(PerfTrace.elapsedMs(since: perfStart)) completed=\(filteredProgress.completedSources) from=detail")
                     }
                     self.sourceSearchProgress = filteredProgress
-                    if !filteredCandidates.isEmpty || self.availableSources.isEmpty {
-                        self.availableSources = filteredCandidates
+                    if !filteredProgress.candidates.isEmpty || self.availableSources.isEmpty {
+                        self.availableSources = filteredProgress.candidates
                     }
                 }
             )
@@ -1324,13 +1304,10 @@ final class BookDetailViewModel: ObservableObject {
             applyMergedState: { [weak self] candidates, unmatched in
                 guard let self else { return }
                 self.availableSources = candidates
-                let prev = self.sourceSearchProgress
-                self.sourceSearchProgress = CandidateSearchProgress(
+                self.sourceSearchProgress = .replacingMerged(
                     candidates: candidates,
-                    completedSources: prev?.completedSources ?? 0,
-                    failedSources: prev?.failedSources ?? 0,
-                    snapshotDate: prev?.snapshotDate,
-                    unmatchedSources: unmatched
+                    unmatched: unmatched,
+                    from: self.sourceSearchProgress
                 )
             },
             onRetryingChanged: { [weak self] retrying in

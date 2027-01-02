@@ -7,6 +7,9 @@ enum LANReadingError: Error, Equatable {
 
 /// Shared with the book worker so queued writes can be cancelled at commit time.
 final class LANReadPermit: @unchecked Sendable {
+    // Only the LAN switch task carries this permit across the use case and database actor.
+    @TaskLocal static var sourceSwitch: LANReadPermit?
+
     private let lock = NSLock()
     private var valid = true
     var active: Bool {
@@ -76,6 +79,19 @@ struct LANReadingContent: Sendable {
         let length = projection.text.utf16.count
         guard length > 0 else { return 0 }
         return min(max(Double(offset) / Double(length), 0), 1)
+    }
+
+    /// 将 0...1 章内比例吸附到合法 Unicode 标量边界上的 UTF-16 展示偏移（不切分代理对）。
+    func snappedDisplayOffset(forFraction fraction: Double) -> Int {
+        let clamped = min(max(fraction, 0), 1)
+        let total = projection.text.utf16.count
+        guard total > 0, clamped > 0 else { return 0 }
+        var candidate = min(total, max(0, Int((Double(total) * clamped).rounded())))
+        while candidate > 0,
+              String.Index(utf16Offset: candidate, in: projection.text).samePosition(in: projection.text.unicodeScalars) == nil {
+            candidate -= 1
+        }
+        return candidate
     }
 }
 
