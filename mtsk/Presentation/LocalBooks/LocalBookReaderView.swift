@@ -207,6 +207,8 @@ struct LocalBookReaderView: View {
     /// 进度保存防抖：延时合并写入，快照没变不重复写（与在线 `scheduleProgressSave` 同一节奏）。
     @State private var progressSaveTask: Task<Void, Never>?
     @State private var lastScheduledProgressKey: String?
+    /// 收到跨端同步且本机尚未发生新翻页时抑制同位置立即回写，防止近当前位置退出/切后台覆盖远端细微偏移。
+    @State private var externalSyncSuppressedSaveKey: String?
     /// 本书已保存的听书进度，只影响听书面板的展示（继续听标题、跳到听书进度），启动决策仍以读库为准。
     @State private var speechResumeProgress: ReadAloudProgressEntry?
     /// “跳到听书进度”的异步定位任务；重复点击或离场时取消旧任务。
@@ -1359,41 +1361,66 @@ struct LocalBookReaderView: View {
               (0..<chapterCount).contains(event.chapterIndex) else {
             return
         }
-        let currentOffset = textOffset ?? initialTextOffset ?? 0
-        if chapter == event.chapterIndex, abs(currentOffset - event.textOffset) <= 16 {
-            return
-        }
-        // 取消待落盘旧位置任务，避免把手机内存旧进度反写覆盖电纸书刚同步的新位置。
-        progressSaveTask?.cancel()
-        progressSaveTask = nil
-        speechJumpTask?.cancel()
-        speechJumpTask = nil
-        let summary = event.displayChapterTitle
-        if localSpeechPosition != nil {
-            lanSyncCoordinator.cancelAll()
-            showReaderToast("电纸书已同步进度：\(summary)")
-            return
-        }
         let bookID = book.id
-        lanSyncCoordinator.schedule { isCurrent in
-            autoReadSession.pause()
-            jumpToLastPage = false
-            let result = await paging.prepareChapter(
-                event.chapterIndex,
-                count: chapterCount,
-                transform: localTextTransform,
-                pdfDisplayMode: pdfDisplayMode
-            )
-            guard isCurrent(), book.id == bookID else { return }
-            guard case .ready = result else {
+        _ = lanSyncCoordinator.handleLocalEvent(
+            event: event,
+            currentChapterIndex: { chapter },
+            currentTextOffset: { textOffset ?? initialTextOffset },
+            isCurrentChapterSettled: {
+                activeLocalCatalogJump == nil
+                    && !awaitsInitialTargetConfirmation
+                    && !isRestoringClampedScrollPosition
+                    && paging.chapters[event.chapterIndex] != nil
+            },
+            isBlockedByLocalMode: localSpeechPosition != nil,
+            cancelPendingLocalSaves: {
+                // 取消待落盘旧位置任务并抑制同位置退出/切后台立即回写，避免覆盖电纸书刚提交的远端细微偏移。
+                progressSaveTask?.cancel()
+                progressSaveTask = nil
+                speechJumpTask?.cancel()
+                speechJumpTask = nil
+                let currentKey = progressSaveKey
+                lastScheduledProgressKey = currentKey
+                externalSyncSuppressedSaveKey = currentKey
+            },
+            prepareForNavigation: {
+                autoReadSession.pause()
+                jumpToLastPage = false
+            },
+            prepareChapter: { chapterIndex, _ in
+                let result = await paging.prepareChapter(
+                    chapterIndex,
+                    count: chapterCount,
+                    transform: localTextTransform,
+                    pdfDisplayMode: pdfDisplayMode
+                )
+                if case .ready = result {
+                    return true
+                }
+                return false
+            },
+            applyChapterAndOffset: { chapterIndex, targetOffset, markTransientStateCommitted in
+                let maxOffset = max((paging.chapters[chapterIndex]?.text.utf16.count ?? 1) - 1, 0)
+                let clamped = min(max(targetOffset, 0), maxOffset)
+                markTransientStateCommitted()
+                goToChapter(chapterIndex, offset: clamped, deferProgressSave: true)
+                let syncedKey = progressSaveKey
+                lastScheduledProgressKey = syncedKey
+                externalSyncSuppressedSaveKey = syncedKey
+            },
+            isReaderStillActive: {
+                book.id == bookID
+            },
+            onNotifyOnly: { summary in
+                showReaderToast("电纸书已同步进度：\(summary)")
+            },
+            onJumpFailed: { summary in
                 showReaderToast("电纸书进度同步跳转失败，请手动切换至\(summary)")
-                return
+            },
+            onSynced: { summary in
+                showReaderToast("已同步电纸书进度：\(summary)")
             }
-            let maxOffset = max((paging.chapters[event.chapterIndex]?.text.utf16.count ?? 1) - 1, 0)
-            let clamped = min(max(event.textOffset, 0), maxOffset)
-            goToChapter(event.chapterIndex, offset: clamped, deferProgressSave: true)
-            showReaderToast("已同步电纸书进度：\(summary)")
-        }
+        )
     }
 
     private func jumpToSavedListeningPosition() {
@@ -3761,6 +3788,7 @@ struct LocalBookReaderView: View {
         webError = nil
         if usesOriginalEPUB { loadingError = nil }
         if !deferProgressSave {
+            externalSyncSuppressedSaveKey = nil
             scheduleProgressSave()
         }
     }
@@ -3909,6 +3937,7 @@ struct LocalBookReaderView: View {
         guard canPersistCurrentLocalProgress else { return }
         let key = progressSaveKey
         guard key != lastScheduledProgressKey else { return }
+        externalSyncSuppressedSaveKey = nil
         lastScheduledProgressKey = key
         let savedChapter = chapter, savedProgress = progression, savedPath = resourcePath, savedOffset = textOffset
         let savedLineFraction = preferences.turnPageType == 3 ? currentLineOffsetFraction : nil
@@ -3959,6 +3988,9 @@ struct LocalBookReaderView: View {
         readingUpdateSource: LastActualReadingUpdateSource?
     ) -> ImmediateProgressSavePayload? {
         guard lanSyncCoordinator.canPersistLocalProgress else { return nil }
+        if activeLocalCatalogJump == nil, externalSyncSuppressedSaveKey == progressSaveKey {
+            return nil
+        }
         let rollback = activeLocalCatalogJump?.rollbackPosition
         if rollback != nil {
             guard !catalogWasRebuilt, !awaitsInitialTargetConfirmation, (book.format != .pdf || pdf != nil) else {

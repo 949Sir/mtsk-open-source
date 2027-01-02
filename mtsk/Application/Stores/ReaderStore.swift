@@ -1792,6 +1792,14 @@ final class ReaderStore: ObservableObject {
         debouncedProgressSaveTask = nil
     }
 
+    /// 跨端同步接管当前进度前，取消待落盘防抖任务并清空内存确认快照，
+    /// 避免防抖定时器或周期自动保存把旧位置回写覆盖远端已提交的细微偏移。
+    func discardConfirmedProgressForExternalSync() {
+        debouncedProgressSaveTask?.cancel()
+        debouncedProgressSaveTask = nil
+        confirmedSnapshot = nil
+    }
+
     func flushConfirmedProgressInBackground(notifyBookshelfWhenSaved: Bool) -> Task<Void, Never>? {
         guard let snapshot = currentConfirmedSnapshot else { return nil }
         debouncedProgressSaveTask?.cancel()
@@ -2740,13 +2748,15 @@ final class ReaderStore: ObservableObject {
     @discardableResult
     func refreshCatalogForExternalSync(
         preferredChapterURL: String?,
-        preferredChapterTitle: String?
+        preferredChapterTitle: String?,
+        onCatalogCommitted: (@MainActor () -> Void)? = nil
     ) async -> Bool {
         await syncChapterList(
             preferredChapterURL: preferredChapterURL,
             preferredChapterTitle: preferredChapterTitle,
             forceRefresh: true,
-            reason: .readerRepair
+            reason: .readerRepair,
+            onCatalogCommitted: onCatalogCommitted
         )
     }
 
@@ -2756,7 +2766,8 @@ final class ReaderStore: ObservableObject {
         preferredChapterTitle: String?,
         forceRefresh: Bool = false,
         reason: ChapterListRefreshContext.Reason = .readerBackground,
-        expectedLoadGeneration: UUID? = nil
+        expectedLoadGeneration: UUID? = nil,
+        onCatalogCommitted: (@MainActor () -> Void)? = nil
     ) async -> Bool {
         if Task.isCancelled {
             return false
@@ -2847,6 +2858,7 @@ final class ReaderStore: ObservableObject {
             ) ?? preferredCatalogFallbackChapter(in: loaded)
             catalogSnapshot = loadedCatalog
             currentChapter = resolvedChapter
+            onCatalogCommitted?()
 
             if initialCatalogNeedsRefresh, let context = catalogBookContext,
                let tocURL = context["tocUrl"] ?? chapterListURL {

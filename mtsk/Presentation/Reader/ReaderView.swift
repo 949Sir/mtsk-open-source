@@ -4550,93 +4550,77 @@ private struct ReaderScreen: View {
               !didRequestReaderExit else {
             return
         }
-        let initialResolution = LANOnlineChapterSyncResolver.resolve(
-            event: event,
-            currentChapter: viewModel.currentChapter,
-            chapters: viewModel.chapters
-        )
-        if case .sameChapter = initialResolution,
-           abs(currentPageLocation.textOffset - event.textOffset) <= 16 {
-            return
-        }
-        // 丢弃本机内存尚未落盘的旧章/旧页确认快照，避免中途退出或切后台反写覆盖电纸书新进度。
-        viewModel.cancelPendingDebouncedProgressSave()
-        scrollRuntime.progressCommitGate.resetForChapterSwitch()
-        let summary = event.displayChapterTitle
-        if case .sourceMismatch = initialResolution {
-            lanSyncCoordinator.cancelAll()
-            Task { @MainActor in
-                await showToast("电纸书已同步进度：\(summary)")
-            }
-            return
-        }
-        if readerSpeechPosition != nil || viewModel.isSwitchingSource {
-            lanSyncCoordinator.cancelAll()
-            Task { @MainActor in
-                await showToast("电纸书已同步进度：\(summary)")
-            }
-            return
-        }
         let bookID = viewModel.bookID
-        lanSyncCoordinator.schedule { isCurrent in
-            autoReadSession.pause()
-            slideLoad.pending = nil
-            pendingJumpToLastPage = false
-
-            var resolution = LANOnlineChapterSyncResolver.resolve(
-                event: event,
-                currentChapter: viewModel.currentChapter,
-                chapters: viewModel.chapters
-            )
-            if case .needsCatalogRefresh = resolution {
-                let preferredURL = event.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                _ = await viewModel.refreshCatalogForExternalSync(
-                    preferredChapterURL: preferredURL.isEmpty ? nil : preferredURL,
-                    preferredChapterTitle: event.chapterTitle
-                )
-                guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID else { return }
-                resolution = LANOnlineChapterSyncResolver.resolve(
-                    event: event,
-                    currentChapter: viewModel.currentChapter,
-                    chapters: viewModel.chapters
-                )
-            }
-
-            switch resolution {
-            case .sameChapter:
-                break
-            case .jumpToChapter(let chapter):
-                let opened = await viewModel.jumpToChapter(chapter)
-                guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID else { return }
-                guard opened,
-                      viewModel.currentChapter.id == chapter.id
-                          || chapterURLMatches(viewModel.currentChapter.url, chapter.url) else {
-                    Task { @MainActor in
-                        await showToast("电纸书进度同步跳转失败，请手动切换至\(summary)")
-                    }
-                    return
+        _ = lanSyncCoordinator.handleOnlineEvent(
+            event: event,
+            currentChapter: { viewModel.currentChapter },
+            chapters: { viewModel.chapters },
+            currentTextOffset: { currentPageLocation.textOffset },
+            isCurrentPageSettledOnCurrentChapter: {
+                guard !viewModel.isSwitchingSource,
+                      currentPageLocationChapterID == viewModel.currentChapter.id,
+                      textNavigation.pending == nil,
+                      pendingBookmarkJump == nil,
+                      activeCatalogJump == nil,
+                      let content = viewModel.content else {
+                    return false
                 }
-            case .needsCatalogRefresh, .sourceMismatch:
-                // 目录版本不一致且刷新后仍无法按稳定章节身份匹配：仅提示，不按章号错跳、不反写错误进度。
+                return isDisplayedContentReady(for: content)
+            },
+            isBlockedByLocalMode: readerSpeechPosition != nil || viewModel.isSwitchingSource,
+            cancelPendingLocalSaves: {
+                // 丢弃本机内存尚未落盘的旧章/旧页确认快照，避免防抖、自动保存或中途退出/切后台反写覆盖电纸书新进度。
+                viewModel.discardConfirmedProgressForExternalSync()
+                scrollRuntime.progressCommitGate.resetForChapterSwitch()
+            },
+            prepareForNavigation: {
+                autoReadSession.pause()
+                slideLoad.pending = nil
+                pendingJumpToLastPage = false
+            },
+            refreshCatalog: { preferredURL, preferredTitle, onCatalogCommitted in
+                await viewModel.refreshCatalogForExternalSync(
+                    preferredChapterURL: preferredURL,
+                    preferredChapterTitle: preferredTitle,
+                    onCatalogCommitted: onCatalogCommitted
+                )
+            },
+            jumpToChapter: { chapter in
+                await viewModel.jumpToChapter(chapter)
+            },
+            applyOffsetOnCurrentChapter: { textOffset, isCurrent, markTransientStateCommitted in
+                guard let content = viewModel.content else { return false }
+                if !isDisplayedContentReady(for: content) {
+                    markTransientStateCommitted()
+                    await updateReaderDisplayText()
+                }
+                guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID,
+                      let latestContent = viewModel.content else { return false }
+                let text = displayedContent(from: latestContent)
+                let clamped = min(max(textOffset, 0), max(text.utf16.count - 1, 0))
+                markTransientStateCommitted()
+                seekVisibleChapter(to: clamped)
+                return true
+            },
+            isReaderStillActive: {
+                !didRequestReaderExit && viewModel.bookID == bookID
+            },
+            onNotifyOnly: { summary in
                 Task { @MainActor in
                     await showToast("电纸书已同步进度：\(summary)")
                 }
-                return
+            },
+            onJumpFailed: { summary in
+                Task { @MainActor in
+                    await showToast("电纸书进度同步跳转失败，请手动切换至\(summary)")
+                }
+            },
+            onSynced: { summary in
+                Task { @MainActor in
+                    await showToast("已同步电纸书进度：\(summary)")
+                }
             }
-
-            guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID,
-                  let content = viewModel.content else { return }
-            if !isDisplayedContentReady(for: content) {
-                await updateReaderDisplayText()
-            }
-            guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID else { return }
-            let text = displayedContent(from: content)
-            let clamped = min(max(event.textOffset, 0), max(text.utf16.count - 1, 0))
-            seekVisibleChapter(to: clamped)
-            Task { @MainActor in
-                await showToast("已同步电纸书进度：\(summary)")
-            }
-        }
+        )
     }
 
     private func jumpToSavedListeningPosition() {
