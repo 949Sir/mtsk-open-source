@@ -40,6 +40,19 @@ enum C15ReadingFlowFixture {
         }
     }
 
+    /// 每次创建测试书源都分配新键，避免上次启动的计数缓存跳过首次失败。
+    static func retryingParagraphCountScript() -> String {
+        let key = "uiTestFlakyParagraphCount-\\(UUID().uuidString)"
+        return """
+        @js:
+        if ('%@chapterIndex' === '1' && !params.nativeTool.getCache('\\(key)')) {
+            params.nativeTool.setCache('\\(key)', '1');
+            throw new Error('flaky paragraph count');
+        }
+        return {response:{indices:'0,2'}};
+        """
+    }
+
     static let argument = "-ui-test-reading-fixture"
     static let databasePrefix = "mtsk-reading-flow-"
     static let alias = "c15-reading-flow"
@@ -188,7 +201,7 @@ enum C15ReadingFlowFixture {
             // flaky 变体：第二章（chapterIndex=1）计数首次抛错、之后恢复，
             // 验证预查失败不被当成功缓存，翻入该章后能重试出气泡。
             content["段评·计数请求"] = ProcessInfo.processInfo.arguments.contains("-ui-test-paragraph-flaky-fixture")
-                ? "@js: if('%@chapterIndex' === '1' && !java.getCache('uiTestFlakyParagraphCount')) { java.setCache('uiTestFlakyParagraphCount', '1'); throw new Error('flaky paragraph count'); } return {response:{indices:'0,2'}};"
+                ? retryingParagraphCountScript()
                 : "@js: return {response:{indices:'0,2'}};"
             content["段评·计数解析"] = "$.indices"
             content["段评·请求信息"] = """

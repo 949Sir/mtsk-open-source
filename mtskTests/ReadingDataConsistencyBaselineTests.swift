@@ -2102,15 +2102,12 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
 
         // 6. 本地书进度更新广播：零在线 SQLite 查询，仅刷新本地书并重排。
         let batchCountBeforeLocal = await spyHistoryRepo.fetchProgressByIDsCalls.count
-        var updatedLocal = localBook
-        updatedLocal.chapterIndex = 1
-        updatedLocal.progression = 0.6
-        updatedLocal.lastReadAt = t0.addingTimeInterval(2_000)
-        try JSONEncoder().encode([updatedLocal]).write(
-            to: tempLocalRoot.appendingPathComponent("library.json"),
-            options: .atomic
+        let saved = await localLibrary.saveProgress(
+            id: localID, chapter: 1, progression: 0.6, refreshShelf: true,
+            eventTime: t0.addingTimeInterval(2_000)
         )
-        await localLibrary.load()
+        XCTAssertTrue(saved)
+        XCTAssertEqual(localLibrary.books.first?.lastReadAt, t0.addingTimeInterval(2_000))
         vm.requestChange(.progressUpdated(bookID: localID))
         try await Task.sleep(nanoseconds: ReadingHistoryViewModel.reloadCoalescingNanoseconds + 120_000_000)
 
