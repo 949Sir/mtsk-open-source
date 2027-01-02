@@ -244,8 +244,10 @@ final class ComicReaderViewModel: ObservableObject {
     private var pendingNavigation: (id: UUID, chapterIndex: Int)?
     /// 已测量的页显示尺寸（pageID → size），滚动容器据此定行高。
     private var measuredSizes: [String: CGSize] = [:]
-    /// 分页模式最近一次真正出图的源页位置；程序化跳转在图片显示前不提交。
+    /// 最近一次真正出图的源页位置；程序化跳转在图片显示前、或滚动至失败页时均不覆盖已确认位置。
     private var confirmedPageLocator: ComicReaderLocator?
+    /// 已出图确认状态机（C01 / D08）：区分待跳转、已出图页集合与最后确认位置。
+    private var confirmationTracker = LocalComicConfirmationTracker()
     /// 显式刷新同章时的代次（即使正文 revision/页数未变，也能强制引擎重建并重拉图片）。
     private var chapterRefreshGenerations: [Int: Int] = [:]
     private var displayPreheatTask: (chapter: Int, page: Int, id: UUID, task: Task<Void, Never>)?
@@ -293,8 +295,17 @@ final class ComicReaderViewModel: ObservableObject {
             lastReadAt: confirmedTime,
             source: .actualReading
         )
-        confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: pageIndex, progressInPage: 0)
-        if !wasConfirmed {
+        let progress = Float(LocalComicPosition.clampUnit(Double(self.progressInPage)))
+        let confirmedPositionChanged = confirmedPageLocator?.chapterIndex != chapterIndex
+            || confirmedPageLocator?.pageIndex != pageIndex
+        _ = confirmationTracker.confirmDisplayedImage(
+            chapterIndex: chapterIndex,
+            pageIndex: pageIndex,
+            pageCount: max(manifest.pages.count, 1),
+            pageOffset: Double(progress)
+        )
+        confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: pageIndex, progressInPage: progress)
+        if !wasConfirmed || confirmedPositionChanged {
             publishProgress()
         }
         return true
@@ -523,6 +534,7 @@ final class ComicReaderViewModel: ObservableObject {
             chapterLoadStates[index] = .ready
             interruptedChapters[index] = nil
             chapterRefreshGenerations[index, default: 0] &+= 1
+            confirmationTracker.invalidateChapter(index)
             currentPageIndex = min(currentPageIndex, max(manifest.pages.count - 1, 0))
             bufferRevision &+= 1
             programmaticNavigationTarget = ComicNavigationTarget(
@@ -679,8 +691,23 @@ final class ComicReaderViewModel: ObservableObject {
         if pageChanged { currentPageIndex = visiblePage }
         let visibleProgress = min(max(progressInPage, 0), 1)
         if self.progressInPage != visibleProgress { self.progressInPage = visibleProgress }
-        // 分页引擎只在锚点图真正显示后上报；记下这一页，供 publishProgress 放行。
+        // 分页引擎只在锚点图真正显示后上报；滚动模式则仅在目标页已确认出图后推进已确认位置，
+        // 保证首次打开成功后滚到加载失败页立刻退出仍保留最近成功页。
         if mode != .scroll {
+            _ = confirmationTracker.confirmDisplayedImage(
+                chapterIndex: chapterIndex,
+                pageIndex: visiblePage,
+                pageCount: max(manifest.pages.count, 1),
+                pageOffset: Double(visibleProgress)
+            )
+            confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: visiblePage,
+                                               progressInPage: visibleProgress)
+        } else if confirmationTracker.reportVisiblePosition(
+            chapterIndex: chapterIndex,
+            pageIndex: visiblePage,
+            pageCount: max(manifest.pages.count, 1),
+            pageOffset: Double(visibleProgress)
+        ) {
             confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: visiblePage,
                                                progressInPage: visibleProgress)
         }
@@ -1102,11 +1129,13 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     private func publishProgress() {
-        // 分页模式：只有已确认出图的源页才能写入；目录跳转、换章和刷新在图片到达前不抢占位置。
-        if mode != .scroll {
+        // 仅允许已确认出图的源页对外上报：分页模式与已确认后的滚动模式均禁止未出图/失败页抢占位置。
+        if mode != .scroll || confirmationTracker.hasConfirmedDisplay {
             guard let confirmed = confirmedPageLocator,
                   confirmed.chapterIndex == currentChapterIndex,
                   confirmed.pageIndex == currentPageIndex else { return }
+            onProgressUpdate?(confirmed)
+            return
         }
         guard let locator = currentLocator() else { return }
         onProgressUpdate?(locator)
@@ -1117,9 +1146,9 @@ final class ComicReaderViewModel: ObservableObject {
         makeLocator(chapterIndex: currentChapterIndex, pageIndex: currentPageIndex, progressInPage: progressInPage)
     }
 
-    /// 保存与加书架使用的位置：分页模式取最近真正出图的一页，避免未显示的跳转目标覆盖进度。
+    /// 保存与加书架使用的位置：优先取最近真正出图的一页，避免未显示的跳转目标或失败页覆盖进度。
     func locatorForSave() -> ComicReaderLocator? {
-        if mode != .scroll, let confirmedPageLocator { return confirmedPageLocator }
+        if let confirmedPageLocator { return confirmedPageLocator }
         return currentLocator()
     }
 

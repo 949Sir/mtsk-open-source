@@ -584,6 +584,62 @@ final class ComicReaderNavigationTests: XCTestCase {
             "裁剪顶部旧章后视口应保持在原锚点附近（期望范围 \(expectedRange)，实际 \(visibleRows)）"
         )
     }
+
+    /// D08 / C01：滚动模式下首次打开成功出图后再滚到加载失败（未出图）页立刻退出，
+    /// `locatorForSave()` 仍返回最近一次成功出图页，且 `onProgressUpdate` 不对外发布失败页。
+    @MainActor
+    func testScrollModeKeepsLastConfirmedDisplayedPageWhenScrollingOntoFailedPage() async throws {
+        let suiteName = "comic-scroll-confirm-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = ComicReaderSettings(userDefaults: defaults)
+        let cacheDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("comic-scroll-confirm-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+
+        let bundle = ComicImageSourceBundle(sourceHeaders: [:], legadoSource: nil, authScope: "test")
+        let manifest = makeComicManifest(index: 0, pageCount: 5)
+        let chapters = [ComicChapterDescriptor(index: 0, id: "c0", url: "https://example.com/c0", title: "第一章")]
+
+        var published: [ComicReaderLocator] = []
+        let viewModel = ComicReaderViewModel(
+            chapters: chapters,
+            startIndex: 0,
+            provider: { _ in (manifest: manifest, source: bundle) },
+            imagePipeline: ComicImagePipeline(
+                transport: UnusedComicTransport(),
+                bytesDecoder: UnusedComicBytesDecoder(),
+                diskCache: ComicImageCache(rootDirectory: cacheDirectory),
+                perSourceConcurrency: 1
+            ),
+            settings: settings,
+            onProgressUpdate: { published.append($0) }
+        )
+        viewModel.activateActualReadingSessionIfNeeded()
+        await viewModel.loadInitial(startPage: 3, startProgress: 0.35)
+        published.removeAll()
+
+        // 1. 第 4 张（索引 3）在页内 0.35 处真正出图确认。
+        XCTAssertTrue(viewModel.confirmDisplayedImage(chapterIndex: 0, pageIndex: 3))
+        XCTAssertEqual(viewModel.locatorForSave()?.pageIndex, 3)
+        XCTAssertEqual(viewModel.locatorForSave()?.progressInPage ?? -1, 0.35, accuracy: 0.001)
+        XCTAssertEqual(published.last?.pageIndex, 3)
+
+        // 2. 滚到索引 4（该页图片加载失败，未触发 confirmDisplayedImage）立刻退出：
+        // 不发布索引 4，locatorForSave() 仍保留索引 3 与 0.35。
+        let publishedBeforeFail = published.count
+        viewModel.reportVisiblePosition(chapterIndex: 0, pageIndex: 4, progressInPage: 0.12)
+        XCTAssertEqual(published.count, publishedBeforeFail, "滚到未出图/失败页不得发布新进度")
+        XCTAssertEqual(viewModel.locatorForSave()?.pageIndex, 3)
+        XCTAssertEqual(viewModel.locatorForSave()?.progressInPage ?? -1, 0.35, accuracy: 0.001)
+
+        // 3. 当索引 4 重试成功出图后，locatorForSave() 与 onProgressUpdate 立即推进至索引 4。
+        XCTAssertTrue(viewModel.confirmDisplayedImage(chapterIndex: 0, pageIndex: 4))
+        XCTAssertEqual(viewModel.locatorForSave()?.pageIndex, 4)
+        XCTAssertEqual(viewModel.locatorForSave()?.progressInPage ?? -1, 0.12, accuracy: 0.001)
+        XCTAssertEqual(published.last?.pageIndex, 4)
+    }
 }
 
 private actor LateDetailCallbackBox {
