@@ -237,6 +237,11 @@ final class LANExternalSyncCoordinator {
             onNotifyOnly(summary)
             return .notifyOnly
         }
+        if case .ambiguousIdentity = initialResolution {
+            invalidateActiveTaskOnly()
+            onNotifyOnly(summary)
+            return .notifyOnly
+        }
 
         // 仅当当前页稳定停留在目标章容差内、且前序同步未提交过未确认临时目录/渲染状态时才免导航跳过；
         // 跳过前仍须先递增代次并取消旧同步任务，阻止在途旧任务释放后落页。
@@ -289,20 +294,32 @@ final class LANExternalSyncCoordinator {
                 let opened = await jumpToChapter(chapter)
                 guard context.isCurrent(), isReaderStillActive() else { return }
                 let landed = currentChapter()
-                let urlUnique = chapters().filter {
+                let currentChapters = chapters()
+                let sameIDCount = currentChapters.filter { !$0.isVolume && $0.id == chapter.id }.count
+                let urlUnique = currentChapters.filter {
                     !$0.isVolume
                         && (landed.sourceID.isEmpty || $0.sourceID.isEmpty || $0.sourceID == landed.sourceID)
                         && chapterURLMatches($0.url, chapter.url)
                 }.count == 1
-                guard opened,
-                      landed.id == chapter.id
-                          || (urlUnique && chapterURLMatches(landed.url, chapter.url)) else {
+                let landedMatchesTarget: Bool
+                if sameIDCount > 1 {
+                    // 底层 ChapterItem.id 不唯一时，ReaderStore 无法安全区分同 id 目录项，绝不误判落页成功。
+                    landedMatchesTarget = false
+                } else if urlUnique {
+                    landedMatchesTarget = landed.id == chapter.id || chapterURLMatches(landed.url, chapter.url)
+                } else {
+                    landedMatchesTarget = landed.id == chapter.id
+                        && landed.index == chapter.index
+                        && normalizedBookMatchText(landed.title) == normalizedBookMatchText(chapter.title)
+                }
+                guard opened, landedMatchesTarget else {
                     onJumpFailed(summary)
                     return
                 }
                 context.markTransientStateCommitted()
-            case .needsCatalogRefresh, .sourceMismatch:
-                // 目录版本不一致或重复 URL 无法消歧：刷新后仍无法按稳定身份确认则仅提示，不错跳、不反写错误进度。
+            case .needsCatalogRefresh, .sourceMismatch, .ambiguousIdentity:
+                // 目录版本不一致、重复 URL 无法消歧或底层 ChapterItem.id 重复无法唯一寻址：
+                // 仅提示，不跳章、不报告成功、不反写错误进度。
                 onNotifyOnly(summary)
                 return
             }
@@ -406,6 +423,9 @@ enum LANOnlineChapterSyncResolver {
         case jumpToChapter(ChapterItem)
         case needsCatalogRefresh
         case sourceMismatch
+        /// 同源目录存在完全相同的 `ChapterItem.id`（`sourceID`/`bookUrl`/`url` 全同），
+        /// 底层 `ReaderStore` 无法按 `id` 安全切换或寻址该目录项，必须拒绝跳转并仅提示。
+        case ambiguousIdentity
     }
 
     nonisolated static func catalogVersion(for chapters: [ChapterItem]) -> String {
@@ -423,6 +443,17 @@ enum LANOnlineChapterSyncResolver {
             return .sourceMismatch
         }
 
+        let hasUniqueAddressableID: (ChapterItem) -> Bool = { target in
+            chapters.filter { !$0.isVolume && $0.id == target.id }.count == 1
+        }
+        let unaddressableResolution: () -> Resolution = {
+            if let eventVersion = event.catalogVersion,
+               eventVersion == catalogVersion(for: chapters) {
+                return .ambiguousIdentity
+            }
+            return .needsCatalogRefresh
+        }
+
         let trimmedURL = event.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedURL.isEmpty {
             let sourceMatches: (ChapterItem) -> Bool = { chapter in
@@ -438,6 +469,9 @@ enum LANOnlineChapterSyncResolver {
                 !$0.isVolume && sourceMatches($0) && chapterURLMatches($0.url, trimmedURL)
             }
             if candidates.count == 1, let matched = candidates.first {
+                guard hasUniqueAddressableID(matched) else {
+                    return unaddressableResolution()
+                }
                 // 先确认 URL 在同源目录中唯一，再允许命中当前章 URL 快路径
                 // （兼容旧快照缺少 bookUrl 或仅规范化差异导致的 id 不同）。
                 if matched.id == currentChapter.id {
@@ -456,12 +490,16 @@ enum LANOnlineChapterSyncResolver {
                 return .jumpToChapter(matched)
             }
             if candidates.count > 1 {
-                // 同源目录出现重复或归一化后相同的 URL：禁止走当前章 URL 快路径，必须经 title 或目录版本消歧。
+                // 同源目录出现重复或归一化后相同的 URL：禁止走当前章 URL 快路径，必须经 title 或目录版本消歧；
+                // 若消歧目标在当前目录内仍共享重复 `ChapterItem.id`，底层 ReaderStore 无法安全寻址，拒绝跳转。
                 let normalizedEventTitle = normalizedBookMatchText(event.chapterTitle)
                 let titleMatches = normalizedEventTitle.isEmpty
                     ? []
                     : candidates.filter { normalizedBookMatchText($0.title) == normalizedEventTitle }
                 if titleMatches.count == 1, let matched = titleMatches.first {
+                    guard hasUniqueAddressableID(matched) else {
+                        return unaddressableResolution()
+                    }
                     return isSameDisambiguatedChapter(matched)
                         ? .sameChapter(currentChapter)
                         : .jumpToChapter(matched)
@@ -481,6 +519,9 @@ enum LANOnlineChapterSyncResolver {
                             || normalizedExactTitle.isEmpty
                             || normalizedEventTitle == normalizedExactTitle
                         if matchesCandidate && titleCompatible {
+                            guard hasUniqueAddressableID(exact) else {
+                                return .ambiguousIdentity
+                            }
                             return isSameDisambiguatedChapter(exact)
                                 ? .sameChapter(currentChapter)
                                 : .jumpToChapter(exact)
@@ -506,6 +547,9 @@ enum LANOnlineChapterSyncResolver {
            !normalizedIndexedTitle.isEmpty,
            normalizedEventTitle != normalizedIndexedTitle {
             return .needsCatalogRefresh
+        }
+        guard hasUniqueAddressableID(indexed) else {
+            return unaddressableResolution()
         }
         return indexed.id == currentChapter.id ? .sameChapter(currentChapter) : .jumpToChapter(indexed)
     }

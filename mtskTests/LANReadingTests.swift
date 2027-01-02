@@ -1714,11 +1714,62 @@ struct LANReadingTests {
         ) == .needsCatalogRefresh)
     }
 
-    /// 同源目录存在重复/归一化同 URL 时的消歧回归：
-    /// 当前章 URL 快路径不得跳过唯一性检查，重复 URL 必须走 title / (catalogVersion, chapterIndex) 消歧，
-    /// 无法区分时返回 `.needsCatalogRefresh`（刷新后仍无法区分则仅提示，不得视为同章或错跳）。
+    /// 同源目录存在重复/归一化同 URL 时的消歧与真实 ReaderStore 接入回归：
+    /// 1) 归一化同 URL 但 `ChapterItem.id` 不同（如末尾斜杠差异）：经标题消歧后，真实 `ReaderStore.jumpToChapter`
+    ///    能准确切换到目标章并加载其正文，绝不被当前章 URL 快路径误判同章；
+    /// 2) 完全相同 `ChapterItem.id`（`sourceID`/`bookUrl`/`url` 全同，无论同名或异名）：底层 `ReaderStore` 无法按 `id`
+    ///    安全切换目录项，必须拒绝跳转仅提示（同版本直接 `.ambiguousIdentity`，失配/缺版本刷新一次后仍重复同样仅提示），
+    ///    绝不经 `ReaderStore.jumpToChapter` 返回 `true` 后误报同步成功。
     @MainActor
     @Test func onlineLANProgressSyncChecksURLUniquenessBeforeCurrentChapterFastPath() async {
+        func makeRealReaderStore(
+            bookID: String,
+            initialChapter: ChapterItem,
+            chapters: [ChapterItem],
+            refreshedChapters: [ChapterItem]? = nil,
+            refreshCounter: LANReaderStoreCatalogRefreshCounter? = nil
+        ) -> ReaderStore {
+            let sourceRepo = LANReaderStoreSourceRepo(alias: initialChapter.sourceID)
+            let cacheRepo = LANReaderStoreCacheRepo()
+            let progressRepo = LANReaderStoreProgressRepo()
+            let extraRepo = LANReaderStoreExtraRepo()
+            let runner = LANReaderStoreTestRunner(chapters: refreshedChapters ?? chapters)
+            let isolatedInFlight = SharedAsyncRequestStore<(ChapterContentModel, SourceRunReport)>(failureTTL: 0)
+            return ReaderStore(
+                bookID: bookID,
+                bookTitle: "跨端测试书",
+                bookAuthor: "测试作者",
+                sourceType: "text",
+                chapter: initialChapter,
+                chapters: chapters,
+                chapterListLoader: { _, _ in
+                    await refreshCounter?.record()
+                    return refreshedChapters ?? chapters
+                },
+                searchBooksUseCase: SearchBooksUseCase(
+                    environment: .current,
+                    sourceRepository: sourceRepo,
+                    runner: runner,
+                    deduplicator: SearchResultDeduplicator()
+                ),
+                fetchBookDetailUseCase: FetchBookDetailUseCase(sourceRepository: sourceRepo, runner: runner),
+                fetchChapterListUseCase: FetchChapterListUseCase(sourceRepository: sourceRepo, cacheRepository: cacheRepo, runner: runner),
+                fetchChapterContentUseCase: FetchChapterContentUseCase(
+                    environment: .current,
+                    sourceRepository: sourceRepo,
+                    cacheRepository: cacheRepo,
+                    runner: runner,
+                    contentCleaner: ContentCleaner(),
+                    inFlightStore: isolatedInFlight
+                ),
+                saveReadingProgressUseCase: SaveReadingProgressUseCase(progressRepository: progressRepo, coverStore: CoverStore()),
+                progressRepository: progressRepo,
+                bookExtraRepository: extraRepo,
+                restoreSavedProgress: false,
+                commitPreparedSourceSwitchUseCase: LANReaderStoreCommitSpy()
+            )
+        }
+
         let dupA = ChapterItem(
             sourceID: "src-a",
             title: "第一章 甲",
@@ -1732,9 +1783,11 @@ struct LANReadingTests {
             index: 1
         )
         let normalizedDupCatalog = [dupA, dupB]
+        #expect(dupA.id != dupB.id)
 
-        // 1. 归一化同 URL 不同章：手机当前在 dupA，远端事件为 dupB（即便不带目录版本且 URL 归一化后等于 dupA），
-        //    绝不得被当前章 URL 快路径误判为 .sameChapter(dupA)，应经标题消歧跳到 dupB。
+        // 1. 归一化同 URL 但 ChapterItem.id 不同的两章：
+        //    手机在 dupA，远端事件为 dupB，绝不得被当前章 URL 快路径误判为 .sameChapter(dupA)，
+        //    并且通过真实 ReaderStore.jumpToChapter 准确切到 dupB（index=1、title=第二章 乙、正文更新）。
         let remoteDupB = LANExternalProgressSyncEvent(
             bookID: "src-a::https://example.invalid/book",
             isLocal: false,
@@ -1763,8 +1816,81 @@ struct LANReadingTests {
             event: remoteDupA, currentChapter: dupA, chapters: normalizedDupCatalog
         ) == .sameChapter(dupA))
 
-        // 2. 完全相同 URL 且同名：仅在目录版本一致时凭 (catalogVersion, chapterIndex) 消歧；
-        //    版本缺失或不一致时无法区分身份，必须返回 .needsCatalogRefresh 而非 .sameChapter。
+        // 空目录无法验证唯一性，先要求刷新目录，不得直接视为同章。
+        #expect(LANOnlineChapterSyncResolver.resolve(
+            event: remoteDupA, currentChapter: dupA, chapters: []
+        ) == .needsCatalogRefresh)
+
+        do {
+            let store = makeRealReaderStore(
+                bookID: "src-a::https://example.invalid/book",
+                initialChapter: dupA,
+                chapters: normalizedDupCatalog
+            )
+            defer { store.stopAutoSave() }
+            await store.load()
+            #expect(store.currentChapter.id == dupA.id)
+            #expect(store.chapterIndex == 0)
+            #expect(store.content != nil)
+
+            let coordinator = LANExternalSyncCoordinator()
+            let synced = LANAsyncSignal()
+            var appliedTargets: [(String, Int)] = []
+            var notifyMessages: [String] = []
+            var failedMessages: [String] = []
+            var syncedMessages: [String] = []
+
+            let action = coordinator.handleOnlineEvent(
+                event: remoteDupB,
+                currentChapter: { store.currentChapter },
+                chapters: { store.chapters },
+                currentTextOffset: { 0 },
+                isCurrentPageSettledOnCurrentChapter: { true },
+                isBlockedByLocalMode: false,
+                cancelPendingLocalSaves: { store.discardConfirmedProgressForExternalSync() },
+                prepareForNavigation: {},
+                refreshCatalog: { url, title, onCommitted in
+                    await store.refreshCatalogForExternalSync(
+                        preferredChapterURL: url,
+                        preferredChapterTitle: title,
+                        onCatalogCommitted: onCommitted
+                    )
+                },
+                jumpToChapter: { chapter in
+                    await store.jumpToChapter(chapter)
+                },
+                applyOffsetOnCurrentChapter: { offset, isCurrent, markTransientStateCommitted in
+                    guard isCurrent(), store.content != nil else { return false }
+                    markTransientStateCommitted()
+                    appliedTargets.append((store.currentChapter.id, offset))
+                    return true
+                },
+                isReaderStillActive: { true },
+                onNotifyOnly: { notifyMessages.append($0) },
+                onJumpFailed: { failedMessages.append($0) },
+                onSynced: { summary in
+                    syncedMessages.append(summary)
+                    synced.fire()
+                }
+            )
+            #expect(action == .scheduleNavigation)
+            await synced.wait()
+            #expect(store.currentChapter.id == dupB.id)
+            #expect(store.currentChapter.index == 1)
+            #expect(store.currentChapter.title == "第二章 乙")
+            #expect(store.chapterIndex == 1)
+            #expect(store.content?.cleanContent.contains("第二章 乙") == true)
+            #expect(appliedTargets.count == 1)
+            #expect(appliedTargets.first?.0 == dupB.id)
+            #expect(appliedTargets.first?.1 == 50)
+            #expect(syncedMessages == ["第二章 乙"])
+            #expect(notifyMessages.isEmpty)
+            #expect(failedMessages.isEmpty)
+        }
+
+        // 2. 完全相同 ChapterItem.id（sameTitleA / sameTitleB，sourceID/bookUrl/url 全同，仅 index 不同）经真实 ReaderStore 验证：
+        //    底层 ReaderStore.jumpToChapter(sameTitleB) 会因 currentChapter.id == sameTitleB.id 直接返回 true 而停留在 index 0，
+        //    因此协调器与解析器必须拒绝跳转并仅提示，绝不误报同步成功。
         let sameTitleA = ChapterItem(
             sourceID: "src-a",
             title: "番外",
@@ -1777,6 +1903,7 @@ struct LANReadingTests {
             url: "https://example.invalid/book/extra",
             index: 1
         )
+        #expect(sameTitleA.id == sameTitleB.id)
         let ambiguousCatalog = [sameTitleA, sameTitleB]
         let ambiguousVersion = LANOnlineChapterSyncResolver.catalogVersion(for: ambiguousCatalog)
 
@@ -1792,7 +1919,7 @@ struct LANReadingTests {
         )
         #expect(LANOnlineChapterSyncResolver.resolve(
             event: versionedB, currentChapter: sameTitleA, chapters: ambiguousCatalog
-        ) == .jumpToChapter(sameTitleB))
+        ) == .ambiguousIdentity)
 
         let versionedA = LANExternalProgressSyncEvent(
             bookID: "src-a::https://example.invalid/book",
@@ -1806,12 +1933,12 @@ struct LANReadingTests {
         )
         #expect(LANOnlineChapterSyncResolver.resolve(
             event: versionedA, currentChapter: sameTitleA, chapters: ambiguousCatalog
-        ) == .sameChapter(sameTitleA))
+        ) == .ambiguousIdentity)
 
         let indistinguishable = LANExternalProgressSyncEvent(
             bookID: "src-a::https://example.invalid/book",
             isLocal: false,
-            chapterIndex: 0,
+            chapterIndex: 1,
             chapterTitle: "番外",
             textOffset: 30,
             chapterURL: "https://example.invalid/book/extra",
@@ -1822,53 +1949,184 @@ struct LANReadingTests {
             event: indistinguishable, currentChapter: sameTitleA, chapters: ambiguousCatalog
         ) == .needsCatalogRefresh)
 
-        // 空目录无法验证唯一性，同样先要求刷新目录，不得直接视为同章。
-        #expect(LANOnlineChapterSyncResolver.resolve(
-            event: remoteDupA, currentChapter: dupA, chapters: []
-        ) == .needsCatalogRefresh)
+        do {
+            let refreshCounter = LANReaderStoreCatalogRefreshCounter()
+            let store = makeRealReaderStore(
+                bookID: "src-a::https://example.invalid/book",
+                initialChapter: sameTitleA,
+                chapters: ambiguousCatalog,
+                refreshedChapters: ambiguousCatalog,
+                refreshCounter: refreshCounter
+            )
+            defer { store.stopAutoSave() }
+            await store.load()
+            #expect(store.currentChapter.id == sameTitleA.id)
+            #expect(store.currentChapter.index == 0)
+            #expect(store.content != nil)
 
-        // 3. 完整在线接入路径验证：无法区分的重复 URL 事件刷新后仍无法消歧时仅提示，不跳章也不按同章直接 seek。
-        let coordinator = LANExternalSyncCoordinator()
-        let notified = LANAsyncSignal()
-        var refreshCount = 0
-        var jumpCount = 0
-        var seekCount = 0
-        var notifyMessages: [String] = []
-        let action = coordinator.handleOnlineEvent(
-            event: indistinguishable,
-            currentChapter: { sameTitleA },
-            chapters: { ambiguousCatalog },
-            currentTextOffset: { 30 },
-            isCurrentPageSettledOnCurrentChapter: { true },
-            isBlockedByLocalMode: false,
-            cancelPendingLocalSaves: {},
-            prepareForNavigation: {},
-            refreshCatalog: { _, _, _ in
-                refreshCount += 1
-                return true
-            },
-            jumpToChapter: { _ in
-                jumpCount += 1
-                return true
-            },
-            applyOffsetOnCurrentChapter: { _, _, _ in
-                seekCount += 1
-                return true
-            },
-            isReaderStillActive: { true },
-            onNotifyOnly: { summary in
-                notifyMessages.append(summary)
-                notified.fire()
-            },
-            onJumpFailed: { _ in },
-            onSynced: { _ in }
-        )
-        #expect(action == .scheduleNavigation)
-        await notified.wait()
-        #expect(refreshCount == 1)
-        #expect(jumpCount == 0)
-        #expect(seekCount == 0)
-        #expect(notifyMessages == ["番外"])
+            let coordinator = LANExternalSyncCoordinator()
+            var seekCount = 0
+            var notifyMessages: [String] = []
+            var failedMessages: [String] = []
+            var syncedMessages: [String] = []
+
+            // 2a. 目录版本一致但 ChapterItem.id 重复：直接仅提示，绝不调用 ReaderStore.jumpToChapter 假成功。
+            let actionVersionedB = coordinator.handleOnlineEvent(
+                event: versionedB,
+                currentChapter: { store.currentChapter },
+                chapters: { store.chapters },
+                currentTextOffset: { 0 },
+                isCurrentPageSettledOnCurrentChapter: { true },
+                isBlockedByLocalMode: false,
+                cancelPendingLocalSaves: { store.discardConfirmedProgressForExternalSync() },
+                prepareForNavigation: {},
+                refreshCatalog: { url, title, onCommitted in
+                    await store.refreshCatalogForExternalSync(
+                        preferredChapterURL: url,
+                        preferredChapterTitle: title,
+                        onCatalogCommitted: onCommitted
+                    )
+                },
+                jumpToChapter: { chapter in
+                    await store.jumpToChapter(chapter)
+                },
+                applyOffsetOnCurrentChapter: { _, _, _ in
+                    seekCount += 1
+                    return true
+                },
+                isReaderStillActive: { true },
+                onNotifyOnly: { notifyMessages.append($0) },
+                onJumpFailed: { failedMessages.append($0) },
+                onSynced: { syncedMessages.append($0) }
+            )
+            #expect(actionVersionedB == .notifyOnly)
+            #expect(await refreshCounter.count == 0)
+            #expect(seekCount == 0)
+            #expect(notifyMessages == ["番外"])
+            #expect(syncedMessages.isEmpty)
+            #expect(failedMessages.isEmpty)
+            #expect(store.currentChapter.index == 0)
+
+            // 2b. 版本失配时经真实 ReaderStore 刷新一次目录；刷新后仍为重复 ChapterItem.id，仅提示而不报告同步成功。
+            let notifiedAfterRefresh = LANAsyncSignal()
+            let actionStale = coordinator.handleOnlineEvent(
+                event: indistinguishable,
+                currentChapter: { store.currentChapter },
+                chapters: { store.chapters },
+                currentTextOffset: { 0 },
+                isCurrentPageSettledOnCurrentChapter: { true },
+                isBlockedByLocalMode: false,
+                cancelPendingLocalSaves: { store.discardConfirmedProgressForExternalSync() },
+                prepareForNavigation: {},
+                refreshCatalog: { url, title, onCommitted in
+                    await store.refreshCatalogForExternalSync(
+                        preferredChapterURL: url,
+                        preferredChapterTitle: title,
+                        onCatalogCommitted: onCommitted
+                    )
+                },
+                jumpToChapter: { chapter in
+                    await store.jumpToChapter(chapter)
+                },
+                applyOffsetOnCurrentChapter: { _, _, _ in
+                    seekCount += 1
+                    return true
+                },
+                isReaderStillActive: { true },
+                onNotifyOnly: { summary in
+                    notifyMessages.append(summary)
+                    notifiedAfterRefresh.fire()
+                },
+                onJumpFailed: { failedMessages.append($0) },
+                onSynced: { syncedMessages.append($0) }
+            )
+            #expect(actionStale == .scheduleNavigation)
+            await notifiedAfterRefresh.wait()
+            #expect(await refreshCounter.count == 1)
+            #expect(seekCount == 0)
+            #expect(notifyMessages == ["番外", "番外"])
+            #expect(syncedMessages.isEmpty)
+            #expect(failedMessages.isEmpty)
+            #expect(store.currentChapter.index == 0)
+        }
+
+        // 3. 完全相同 raw URL 但不同标题的两章（sameURLDiffTitleA / sameURLDiffTitleB，ChapterItem.id 仍相同）：
+        //    即便标题唯一命中 B，真实 ReaderStore 仍无法按相同 id 切换，必须拒绝跳转并仅提示。
+        do {
+            let sameURLA = ChapterItem(
+                sourceID: "src-a",
+                title: "第一章 甲",
+                url: "https://example.invalid/book/same",
+                index: 0
+            )
+            let sameURLB = ChapterItem(
+                sourceID: "src-a",
+                title: "第二章 乙",
+                url: "https://example.invalid/book/same",
+                index: 1
+            )
+            #expect(sameURLA.id == sameURLB.id)
+            let sameURLCatalog = [sameURLA, sameURLB]
+            let sameURLVersion = LANOnlineChapterSyncResolver.catalogVersion(for: sameURLCatalog)
+            let remoteSameURLB = LANExternalProgressSyncEvent(
+                bookID: "src-a::https://example.invalid/book",
+                isLocal: false,
+                chapterIndex: 1,
+                chapterTitle: "第二章 乙",
+                textOffset: 40,
+                chapterURL: "https://example.invalid/book/same",
+                sourceID: "src-a",
+                catalogVersion: sameURLVersion
+            )
+            #expect(LANOnlineChapterSyncResolver.resolve(
+                event: remoteSameURLB, currentChapter: sameURLA, chapters: sameURLCatalog
+            ) == .ambiguousIdentity)
+
+            let store = makeRealReaderStore(
+                bookID: "src-a::https://example.invalid/book",
+                initialChapter: sameURLA,
+                chapters: sameURLCatalog
+            )
+            defer { store.stopAutoSave() }
+            await store.load()
+            let coordinator = LANExternalSyncCoordinator()
+            var seekCount = 0
+            var notifyMessages: [String] = []
+            var syncedMessages: [String] = []
+            let action = coordinator.handleOnlineEvent(
+                event: remoteSameURLB,
+                currentChapter: { store.currentChapter },
+                chapters: { store.chapters },
+                currentTextOffset: { 0 },
+                isCurrentPageSettledOnCurrentChapter: { true },
+                isBlockedByLocalMode: false,
+                cancelPendingLocalSaves: { store.discardConfirmedProgressForExternalSync() },
+                prepareForNavigation: {},
+                refreshCatalog: { url, title, onCommitted in
+                    await store.refreshCatalogForExternalSync(
+                        preferredChapterURL: url,
+                        preferredChapterTitle: title,
+                        onCatalogCommitted: onCommitted
+                    )
+                },
+                jumpToChapter: { chapter in
+                    await store.jumpToChapter(chapter)
+                },
+                applyOffsetOnCurrentChapter: { _, _, _ in
+                    seekCount += 1
+                    return true
+                },
+                isReaderStillActive: { true },
+                onNotifyOnly: { notifyMessages.append($0) },
+                onJumpFailed: { _ in },
+                onSynced: { syncedMessages.append($0) }
+            )
+            #expect(action == .notifyOnly)
+            #expect(seekCount == 0)
+            #expect(notifyMessages == ["第二章 乙"])
+            #expect(syncedMessages.isEmpty)
+            #expect(store.currentChapter.index == 0)
+        }
     }
 
     /// 在线阅读器跨端同步完整接入边界确定性回归：
@@ -2378,6 +2636,143 @@ private final class LANAsyncSignal {
     func wait() async {
         if fired { return }
         await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+private actor LANReaderStoreCatalogRefreshCounter {
+    private(set) var count = 0
+    func record() { count += 1 }
+}
+
+private actor LANReaderStoreProgressRepo: ProgressRepositoryProtocol {
+    func fetch(bookID: String) async throws -> ReadingProgressEntry? { nil }
+    func fetchAll(limit: Int) async throws -> [ReadingProgressEntry] { [] }
+    func save(_ entry: ReadingProgressEntry) async throws {}
+    func remove(bookID: String) async throws {}
+    func count() async throws -> Int { 0 }
+}
+
+private actor LANReaderStoreExtraRepo: BookExtraRepositoryProtocol {
+    func fetch(bookID: String) async throws -> BookExtraEntry? { nil }
+    func fetchAll() async throws -> [BookExtraEntry] { [] }
+    func save(_ entry: BookExtraEntry) async throws {}
+    func update(bookID: String, _ mutation: @Sendable (inout BookExtraEntry) throws -> Void) async throws -> BookExtraEntry {
+        var entry = BookExtraEntry(bookID: bookID)
+        try mutation(&entry)
+        return entry
+    }
+    func remove(bookID: String) async throws {}
+    func clearGroupID(_ groupID: String) async throws {}
+}
+
+private actor LANReaderStoreCommitSpy: CommitPreparedSourceSwitchUseCaseProtocol {
+    func execute(request: SourceSwitchCommitRequest) async throws -> SourceSwitchCommitResult {
+        throw ReaderError.storageFailure("unused")
+    }
+}
+
+private actor LANReaderStoreCacheRepo: CacheRepositoryProtocol {
+    func fetch(sourceID: String, chapterURL: String) async throws -> ChapterCacheEntry? { nil }
+    func cachedChapterIDs(sourceID: String, chapterIDs: [String]) async throws -> Set<String> { [] }
+    func save(_ entry: ChapterCacheEntry) async throws {}
+    func remove(sourceID: String, chapterURL: String) async throws {}
+    func fetchChapterList(sourceID: String, chapterListURL: String) async throws -> ChapterListCacheEntry? { nil }
+    func saveChapterList(_ entry: ChapterListCacheEntry) async throws {}
+    func saveChapterList(_ entry: ChapterListCacheEntry, expectingRawJSON: String?) async throws {}
+}
+
+private actor LANReaderStoreSourceRepo: SourceRepositoryProtocol {
+    private let source: StoredSource
+    init(alias: String) {
+        let action = SourceAction(
+            actionID: "searchBook", parserID: "Legado", host: nil, httpHeaders: nil, validConfig: nil,
+            responseFormatType: "json", responseDecryptType: nil, jsParser: nil, requestInfo: "",
+            list: nil, bookName: nil, title: nil, detailUrl: nil, url: nil, author: nil, cover: nil,
+            desc: nil, cat: nil, status: nil, lastChapterTitle: nil, updateTime: nil, chapterListUrl: nil,
+            content: nil, nextPageUrl: nil, moreKeys: nil
+        )
+        let normAction = NormalizedSourceAction(
+            actionID: "searchBook", parserID: "Legado", host: "", httpHeaders: [:], validConfig: nil,
+            responseFormatType: "json", responseDecryptType: nil, jsParser: nil, requestInfo: "",
+            list: nil, bookName: nil, title: nil, detailUrl: nil, url: nil, author: nil, cover: nil,
+            desc: nil, cat: nil, status: nil, lastChapterTitle: nil, updateTime: nil, chapterListUrl: nil,
+            content: nil, nextPageUrl: nil, moreKeys: [:]
+        )
+        let bookSource = BookSource(
+            sourceName: "测试源", sourceUrl: "https://example.invalid", sourceGroup: nil, sourceType: "text",
+            enable: 1, weight: "0", miniAppVersion: nil, lastModifyTime: nil, httpHeaders: nil,
+            searchBook: action, bookDetail: action, chapterList: action,
+            chapterContent: action, bookWorld: nil, legadoSource: nil, loginUrl: nil
+        )
+        let normalized = NormalizedBookSource(
+            alias: alias, sourceName: "测试源", sourceUrl: "https://example.invalid", sourceType: "text",
+            isEnabled: true, weight: 0, miniAppVersion: nil, lastModifyTime: nil, httpHeaders: [:],
+            searchBook: normAction, bookDetail: normAction, chapterList: normAction,
+            chapterContent: normAction, bookWorld: [:], ruleEngine: "legado", legadoSource: nil
+        )
+        self.source = StoredSource(
+            alias: alias, rawJSON: "{}", importedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000), source: bookSource, normalized: normalized
+        )
+    }
+    func upsert(_ storedSource: StoredSource) async throws -> Bool { true }
+    func fetchAll() async throws -> [StoredSource] { [source] }
+    func fetchEnabled() async throws -> [StoredSource] { [source] }
+    func fetchEnabledForExecution() async throws -> [StoredSource] { [source] }
+    func fetchSource(alias: String) async throws -> StoredSource? { source.alias == alias ? source : nil }
+    func resolveExecutionSource(alias: String) async throws -> StoredSource? { source.alias == alias ? source : nil }
+    func disableSource(_ alias: String) async throws {}
+    func deleteSource(_ alias: String) async throws {}
+}
+
+private actor LANReaderStoreTestRunner: SourceActionRunning {
+    private let chapters: [ChapterItem]
+
+    init(chapters: [ChapterItem]) {
+        self.chapters = chapters
+    }
+
+    nonisolated func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    nonisolated func runBookWorld(source: NormalizedBookSource, category: String, filterKey: String?, filterValue: String?, extraFilters: [String: String], actionOverride: NormalizedSourceAction?, pageIndex: Int) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    nonisolated func runBookDetail(source: NormalizedBookSource, inputURL: String, book: [String: String]) async throws -> (BookDetailModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
+        let report = SourceRunReport(
+            sourceID: source.alias, sourceName: source.sourceName, actionID: "chapterList",
+            success: true, runtimeEngine: "legado", requestURL: nil, message: nil, elapsedMs: 5
+        )
+        return (chapters, report)
+    }
+
+    func runChapterContent(source: NormalizedBookSource, inputURL: String, maxPageCount: Int, nextChapterURL: String?, chapterTitle: String?, book: [String: String]) async throws -> (ChapterContentModel, SourceRunReport) {
+        let matched = chapters.first { $0.url == inputURL }
+        let title = matched?.title ?? chapterTitle ?? "未知"
+        let body = "\(title)正文内容。" + String(repeating: "章节内可正常阅读的测试文字。", count: 15)
+        let content = ChapterContentModel(
+            sourceID: source.alias,
+            title: title,
+            rawContent: body,
+            cleanContent: body,
+            nextPageUrl: nil,
+            finalURL: nil
+        )
+        let report = SourceRunReport(
+            sourceID: source.alias, sourceName: source.sourceName, actionID: "chapterContent",
+            success: true, runtimeEngine: "legado", requestURL: nil, message: nil, elapsedMs: 5
+        )
+        return (content, report)
+    }
+
+    nonisolated func runChapterReviews(source: NormalizedBookSource, chapterURL: String, title: String?, nextChapterURL: String?) async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
     }
 }
 
