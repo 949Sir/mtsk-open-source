@@ -25,6 +25,12 @@ struct PrefetchWindowDecision: Sendable, Equatable {
     let bufferDuration: TimeInterval
 }
 
+/// 一次预取调度的冻结计划：钉缓存键与启动预取共同消费同一份结果，避免窗口/缓冲重复计算漂移。
+struct PrefetchPlan: Sendable {
+    let segments: [SpeechSegment]
+    let decision: PrefetchWindowDecision
+}
+
 /// 预取窗口策略：按最近成功合成的耗时动态调整预取段数（慢引擎多攒、快引擎少浪费）。
 ///
 /// - 冷启动（样本不足）：沿用原固定 6 段，保持既有启动行为，不改用未经验证的窗口。
@@ -66,10 +72,14 @@ struct PrefetchWindowPolicy: Sendable, Equatable {
         self.safetyMargin = safetyMargin
     }
 
-    func medianLatency(from recentLatencies: [TimeInterval]) -> TimeInterval? {
-        let usable = recentLatencies
+    private func usableLatencies(from recentLatencies: [TimeInterval]) -> [TimeInterval] {
+        recentLatencies
             .suffix(sampleLimit)
             .filter { $0.isFinite && $0 >= 0 }
+    }
+
+    func medianLatency(from recentLatencies: [TimeInterval]) -> TimeInterval? {
+        let usable = usableLatencies(from: recentLatencies)
         guard usable.count >= minimumSamplesForAdaptation else { return nil }
         let sorted = usable.sorted()
         let middle = sorted.count / 2
@@ -90,20 +100,11 @@ struct PrefetchWindowPolicy: Sendable, Equatable {
         return min(targetBufferDuration, max(minimumBufferDuration, desired))
     }
 
-    func recommendedSegmentCount(
-        recentLatencies: [TimeInterval],
+    private func segmentCount(
         segments: [SpeechSegment],
-        targetBufferDuration: TimeInterval
+        hardMaximum: Int,
+        buffer: TimeInterval
     ) -> Int {
-        guard !segments.isEmpty else { return 0 }
-        let hardMaximum = min(segments.count, max(maximumSegmentCount, 1))
-        guard medianLatency(from: recentLatencies) != nil else {
-            return min(hardMaximum, max(coldStartSegmentCount, 1))
-        }
-        let buffer = effectiveBufferDuration(
-            recentLatencies: recentLatencies,
-            targetBufferDuration: targetBufferDuration
-        )
         var accumulated: TimeInterval = 0
         var count = 0
         for segment in segments.prefix(hardMaximum) {
@@ -114,25 +115,90 @@ struct PrefetchWindowPolicy: Sendable, Equatable {
         return min(hardMaximum, max(minimumSegmentCount, count))
     }
 
+    /// 多 profile 版本：按各候选段实际解析到的 profile 取所需缓冲的最大值（相关慢引擎决定窗口），
+    /// 任一相关 profile 尚无足够样本时保留冷启动 6 段下限，避免在未知慢引擎上误收缩。
+    func decision(
+        recentLatenciesByProfileID: [UUID: [TimeInterval]],
+        segments: [SpeechSegment],
+        profileIDs: [UUID?],
+        targetBufferDuration: TimeInterval
+    ) -> PrefetchWindowDecision {
+        guard !segments.isEmpty else {
+            return PrefetchWindowDecision(
+                segmentCount: 0,
+                sampleCount: 0,
+                medianLatency: nil,
+                bufferDuration: targetBufferDuration
+            )
+        }
+        let hardMaximum = min(segments.count, max(maximumSegmentCount, 1))
+        let relevantIDs = Set(profileIDs.compactMap { $0 })
+        var maxSampleCount = 0
+        var maxBuffer: TimeInterval = 0
+        var drivingLatency: TimeInterval?
+        var hasKnownProfile = false
+        var hasUnknownProfile = false
+        for id in relevantIDs {
+            let samples = recentLatenciesByProfileID[id] ?? []
+            maxSampleCount = max(maxSampleCount, usableLatencies(from: samples).count)
+            guard let latency = medianLatency(from: samples) else {
+                hasUnknownProfile = true
+                continue
+            }
+            hasKnownProfile = true
+            let buffer = effectiveBufferDuration(
+                recentLatencies: samples,
+                targetBufferDuration: targetBufferDuration
+            )
+            if buffer > maxBuffer || drivingLatency == nil {
+                maxBuffer = buffer
+                drivingLatency = latency
+            }
+        }
+        guard hasKnownProfile else {
+            return PrefetchWindowDecision(
+                segmentCount: min(hardMaximum, max(coldStartSegmentCount, 1)),
+                sampleCount: maxSampleCount,
+                medianLatency: nil,
+                bufferDuration: targetBufferDuration
+            )
+        }
+        var count = segmentCount(segments: segments, hardMaximum: hardMaximum, buffer: maxBuffer)
+        if hasUnknownProfile {
+            count = max(count, min(hardMaximum, max(coldStartSegmentCount, 1)))
+        }
+        return PrefetchWindowDecision(
+            segmentCount: count,
+            sampleCount: maxSampleCount,
+            medianLatency: drivingLatency,
+            bufferDuration: maxBuffer
+        )
+    }
+
     func decision(
         recentLatencies: [TimeInterval],
         segments: [SpeechSegment],
         targetBufferDuration: TimeInterval
     ) -> PrefetchWindowDecision {
-        let usable = recentLatencies.suffix(sampleLimit).filter { $0.isFinite && $0 >= 0 }
-        return PrefetchWindowDecision(
-            segmentCount: recommendedSegmentCount(
-                recentLatencies: recentLatencies,
-                segments: segments,
-                targetBufferDuration: targetBufferDuration
-            ),
-            sampleCount: usable.count,
-            medianLatency: medianLatency(from: recentLatencies),
-            bufferDuration: effectiveBufferDuration(
-                recentLatencies: recentLatencies,
-                targetBufferDuration: targetBufferDuration
-            )
+        let profileID = UUID()
+        return decision(
+            recentLatenciesByProfileID: [profileID: recentLatencies],
+            segments: segments,
+            profileIDs: Array(repeating: profileID, count: segments.count),
+            targetBufferDuration: targetBufferDuration
         )
+    }
+
+    func recommendedSegmentCount(
+        recentLatencies: [TimeInterval],
+        segments: [SpeechSegment],
+        targetBufferDuration: TimeInterval
+    ) -> Int {
+        decision(
+            recentLatencies: recentLatencies,
+            segments: segments,
+            targetBufferDuration: targetBufferDuration
+        ).segmentCount
     }
 }
 
@@ -511,16 +577,66 @@ actor ReadAloudCoordinator {
         synthesisLatenciesByProfile[profileID] = samples
     }
 
-    /// 当前 profile 最近合成样本对应的预取窗口决策（供会话层按窗口钉键与诊断日志）。
+    /// 按候选段实际解析到的 profile 计算预取窗口决策；多角色混合时取相关慢引擎所需缓冲，
+    /// 系统语音/当前不可用官方 profile 不参与耗时要求。
     func prefetchWindowDecision(
         for segments: [SpeechSegment],
-        profile: TTSProviderProfile
+        profile: TTSProviderProfile,
+        resolvedProfiles: [String: TTSProviderProfile]? = nil
     ) -> PrefetchWindowDecision {
-        prefetchWindowPolicy.decision(
-            recentLatencies: synthesisLatenciesByProfile[profile.id] ?? [],
+        let profileIDs: [UUID?] = segments.map { segment in
+            let segProfile: TTSProviderProfile
+            if let resolvedProfiles {
+                guard let resolved = resolvedProfiles[segment.id] else { return nil }
+                segProfile = resolved
+            } else {
+                segProfile = profile
+            }
+            guard segProfile.kind != .system else { return nil }
+            if segProfile.isOfficial && !officialServiceConfiguredProvider() { return nil }
+            return segProfile.id
+        }
+        return prefetchWindowPolicy.decision(
+            recentLatenciesByProfileID: synthesisLatenciesByProfile,
             segments: segments,
+            profileIDs: profileIDs,
             targetBufferDuration: targetBufferDuration
         )
+    }
+
+    /// 产出实际预取计划：与 `schedulePrefetch(plan:)` 及会话钉键共用同一份结果。
+    /// 只有真正进入调度的段才留在 `segments`（已应用窗口、缓冲累计截断、系统/不可用过滤）。
+    func makePrefetchPlan(
+        for segments: [SpeechSegment],
+        profile: TTSProviderProfile,
+        resolvedProfiles: [String: TTSProviderProfile]? = nil
+    ) -> PrefetchPlan {
+        let decision = prefetchWindowDecision(
+            for: segments,
+            profile: profile,
+            resolvedProfiles: resolvedProfiles
+        )
+        guard decision.segmentCount > 0 else {
+            return PrefetchPlan(segments: [], decision: decision)
+        }
+        var selected: [SpeechSegment] = []
+        selected.reserveCapacity(min(decision.segmentCount, segments.count))
+        var accumulatedDuration: TimeInterval = 0
+        for segment in segments.prefix(decision.segmentCount) {
+            if accumulatedDuration >= decision.bufferDuration { break }
+            accumulatedDuration += segment.estimatedDuration
+            let segProfile: TTSProviderProfile
+            if let resolvedProfiles {
+                guard let resolved = resolvedProfiles[segment.id] else { continue }
+                segProfile = resolved
+            } else {
+                segProfile = profile
+            }
+            guard segProfile.kind != .system else { continue }
+            if segProfile.isOfficial && !officialServiceConfiguredProvider() { continue }
+            selected.append(segment)
+        }
+        return PrefetchPlan(segments: selected, decision: decision)
     }
 
     func setPinnedKeys(_ keys: Set<String>) {
@@ -539,9 +655,38 @@ actor ReadAloudCoordinator {
 
     // MARK: - Sliding Time-Window Prefetch (~30s buffer)
 
+    /// 兼容入口：按候选片段现算计划再调度；会话层应使用 `makePrefetchPlan` 后传 `plan:`。
     func schedulePrefetch(
         segments: [SpeechSegment],
         from currentIndex: Int,
+        profile: TTSProviderProfile,
+        provider: any TTSProvider,
+        sessionGeneration: UInt64,
+        resolvedProfiles: [String: TTSProviderProfile]? = nil,
+        resolvedProviders: [String: any TTSProvider]? = nil,
+        onSegmentReady: (@Sendable (String, String, URL, UInt64) -> Void)? = nil
+    ) async {
+        let startIndex = currentIndex + 1
+        guard startIndex < segments.count else { return }
+        let prefetchPlan = makePrefetchPlan(
+            for: Array(segments[startIndex...]),
+            profile: profile,
+            resolvedProfiles: resolvedProfiles
+        )
+        await schedulePrefetch(
+            plan: prefetchPlan,
+            profile: profile,
+            provider: provider,
+            sessionGeneration: sessionGeneration,
+            resolvedProfiles: resolvedProfiles,
+            resolvedProviders: resolvedProviders,
+            onSegmentReady: onSegmentReady
+        )
+    }
+
+    /// 执行冻结的预取计划：不再重新计算窗口/缓冲，保证与调用方钉键/决策完全一致。
+    func schedulePrefetch(
+        plan prefetchPlan: PrefetchPlan,
         profile: TTSProviderProfile,
         provider: any TTSProvider,
         sessionGeneration: UInt64,
@@ -555,26 +700,13 @@ actor ReadAloudCoordinator {
             logger.debug("prefetchGenerationRejected gen=\(sessionGeneration, privacy: .public) floor=\(self.minimumAcceptedGeneration, privacy: .public)")
             return
         }
+        guard !prefetchPlan.segments.isEmpty else { return }
 
-        let startIndex = currentIndex + 1
-        guard startIndex < segments.count else { return }
-
-        let candidateSegments = Array(segments[startIndex...])
-        let decision = prefetchWindowDecision(for: candidateSegments, profile: profile)
-        let window = decision.segmentCount
-        guard window > 0 else { return }
-        let effectiveBufferDuration = decision.bufferDuration
+        let decision = prefetchPlan.decision
         let medianMilliseconds = Int(((decision.medianLatency ?? -1) * 1000).rounded())
-        logger.debug("prefetchWindow gen=\(sessionGeneration, privacy: .public) window=\(window, privacy: .public) samples=\(decision.sampleCount, privacy: .public) medianMs=\(medianMilliseconds, privacy: .public) bufferMs=\(Int((effectiveBufferDuration * 1000).rounded()), privacy: .public)")
+        logger.debug("prefetchWindow gen=\(sessionGeneration, privacy: .public) window=\(decision.segmentCount, privacy: .public) planned=\(prefetchPlan.segments.count, privacy: .public) samples=\(decision.sampleCount, privacy: .public) medianMs=\(medianMilliseconds, privacy: .public) bufferMs=\(Int((decision.bufferDuration * 1000).rounded()), privacy: .public)")
 
-        var accumulatedDuration: TimeInterval = 0.0
-
-        // A paragraph of short sentences must not start a burst of simultaneous model requests.
-        // Window size adapts to recent synthesis latency; accumulated audio still caps the burst.
-        for idx in startIndex..<min(segments.count, startIndex + window) {
-            let seg = segments[idx]
-            if accumulatedDuration >= effectiveBufferDuration { break }
-            accumulatedDuration += seg.estimatedDuration
+        for seg in prefetchPlan.segments {
             // Every prefetched segment uses the same immutable role profile as playback.
             if let resolvedProfiles, resolvedProfiles[seg.id] == nil { continue }
             let segProfile = resolvedProfiles?[seg.id] ?? profile
@@ -596,7 +728,6 @@ actor ReadAloudCoordinator {
             } else {
                 if let existing = prefetchTasks[cacheKey] {
                     if existing.sessionGeneration >= sessionGeneration {
-                        if accumulatedDuration >= effectiveBufferDuration { break }
                         continue
                     }
                     existing.task.cancel()
@@ -630,10 +761,6 @@ actor ReadAloudCoordinator {
                     sessionGeneration: sessionGeneration,
                     task: task
                 )
-            }
-
-            if accumulatedDuration >= effectiveBufferDuration {
-                break
             }
         }
     }

@@ -1054,8 +1054,8 @@ final class ReadAloudSessionStore: ObservableObject {
         chapterTask: Task<ReadAloudChapter?, Never>,
         audioTask: Task<Void, Never>?
     )?
-    /// 上一次写进诊断日志的预取窗口（仅窗口变化时记录，避免每段刷屏）。
-    private var lastLoggedPrefetchWindow: (profileID: UUID, segmentCount: Int)?
+    /// 上一次写进诊断日志的预取窗口（仅窗口/实际计划变化时记录，避免每段刷屏）。
+    private var lastLoggedPrefetchWindow: (profileID: UUID, segmentCount: Int, plannedCount: Int)?
     /// 暂停中切换音色后，旧音频已废弃，下次 resume 需重新合成而非恢复旧声音。
     private var needsResynthesisOnResume = false
 
@@ -1656,12 +1656,18 @@ final class ReadAloudSessionStore: ObservableObject {
                 }
             )
             let candidateHead = Array(upcoming.prefix(ReadAloudCoordinator.maximumAdaptivePrefetchedSegments))
-            let prefetchDecision = await coordinator.prefetchWindowDecision(for: candidateHead, profile: profile)
-            let upcomingHead = Array(candidateHead.prefix(prefetchDecision.segmentCount))
-            let resolvedProfiles = Dictionary(uniqueKeysWithValues: upcomingHead.compactMap { segment in
+            let candidateProfiles = Dictionary(uniqueKeysWithValues: candidateHead.compactMap { segment in
                 chapterConfig.profile(for: segment.roleID, profiles: availableProfiles, fallback: profile)
                     .map { (segment.id, $0) }
             })
+            let prefetchPlan = await coordinator.makePrefetchPlan(
+                for: candidateHead,
+                profile: profile,
+                resolvedProfiles: candidateProfiles
+            )
+            let upcomingHead = prefetchPlan.segments
+            let plannedIDs = Set(upcomingHead.map(\.id))
+            let resolvedProfiles = candidateProfiles.filter { plannedIDs.contains($0.key) }
             let prefetchContext: (generation: UInt64, providers: [String: any TTSProvider])? = await MainActor.run { [weak self] in
                 guard let self,
                       !Task.isCancelled,
@@ -1694,15 +1700,15 @@ final class ReadAloudSessionStore: ObservableObject {
             guard let prefetchContext, prefetchAudio, !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 self?.logPrefetchWindowIfNeeded(
-                    prefetchDecision,
+                    prefetchPlan.decision,
                     profile: profile,
                     candidateCount: candidateHead.count,
+                    plannedCount: upcomingHead.count,
                     scope: "next"
                 )
             }
             await coordinator.schedulePrefetch(
-                segments: upcomingHead,
-                from: -1,
+                plan: prefetchPlan,
                 profile: profile,
                 provider: provider,
                 sessionGeneration: prefetchContext.generation,
@@ -2031,6 +2037,11 @@ final class ReadAloudSessionStore: ObservableObject {
     /// 测试用：当前协调器在途预取任务的完成句柄快照（经 actor 隔离访问）。
     func debugPrefetchCompletionHandles() async -> [ReadAloudCoordinator.DebugPrefetchCompletionHandle] {
         await coordinator.debugPrefetchCompletionHandles()
+    }
+
+    /// 测试用：下一章预取当前钉住的缓存键数量（只暴露数量，不暴露缓存键）。
+    func debugNextChapterPinnedCacheKeyCount() -> Int {
+        nextChapterPinnedCacheKeys.count
     }
 #endif
 
@@ -3547,19 +3558,23 @@ final class ReadAloudSessionStore: ObservableObject {
             return (segID, sameService ? provider : providerFactory(segProfile))
         })
         Task { [weak self, coordinator] in
-            let decision = await coordinator.prefetchWindowDecision(for: upcoming, profile: profile)
+            let prefetchPlan = await coordinator.makePrefetchPlan(
+                for: upcoming,
+                profile: profile,
+                resolvedProfiles: profiles
+            )
             await MainActor.run { [weak self] in
                 guard let self, self.generation == expectedGeneration else { return }
                 self.logPrefetchWindowIfNeeded(
-                    decision,
+                    prefetchPlan.decision,
                     profile: profile,
                     candidateCount: upcoming.count,
+                    plannedCount: prefetchPlan.segments.count,
                     scope: "current"
                 )
             }
             await coordinator.schedulePrefetch(
-                segments: upcoming,
-                from: -1,
+                plan: prefetchPlan,
                 profile: profile,
                 provider: provider,
                 sessionGeneration: expectedGeneration,
@@ -3585,19 +3600,21 @@ final class ReadAloudSessionStore: ObservableObject {
         _ decision: PrefetchWindowDecision,
         profile: TTSProviderProfile,
         candidateCount: Int,
+        plannedCount: Int,
         scope: String
     ) {
         if let last = lastLoggedPrefetchWindow,
            last.profileID == profile.id,
-           last.segmentCount == decision.segmentCount {
+           last.segmentCount == decision.segmentCount,
+           last.plannedCount == plannedCount {
             return
         }
-        lastLoggedPrefetchWindow = (profile.id, decision.segmentCount)
+        lastLoggedPrefetchWindow = (profile.id, decision.segmentCount, plannedCount)
         let medianMilliseconds = decision.medianLatency.map { String(Int(($0 * 1000).rounded())) } ?? "none"
         let bufferMilliseconds = Int((decision.bufferDuration * 1000).rounded())
         logDiagnostic(
             "prefetchWindow",
-            detail: "scope=\(scope) kind=\(profile.kind.rawValue) candidates=\(candidateCount) samples=\(decision.sampleCount) medianSynthMs=\(medianMilliseconds) bufferMs=\(bufferMilliseconds) window=\(decision.segmentCount)"
+            detail: "scope=\(scope) kind=\(profile.kind.rawValue) candidates=\(candidateCount) planned=\(plannedCount) samples=\(decision.sampleCount) medianSynthMs=\(medianMilliseconds) bufferMs=\(bufferMilliseconds) window=\(decision.segmentCount)"
         )
     }
 

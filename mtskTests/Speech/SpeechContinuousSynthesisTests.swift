@@ -116,8 +116,8 @@ struct SpeechContinuousSynthesisTests {
                 ns.substring(with: $0.sourceUTF16Range) == $0.text
             })
             let cueRanges = segment.cues.map(\.sourceUTF16Range)
-            #expect(zip(cueRanges, cueRanges.dropFirst()).allSatisfy {
-                NSMaxRange($0.location) <= $1.location
+            #expect(zip(cueRanges, cueRanges.dropFirst()).allSatisfy { pair in
+                NSMaxRange(pair.0) <= pair.1.location
             })
             #expect(segment.cues.allSatisfy {
                 $0.sourceUTF16Range.location >= segment.sourceUTF16Range.location

@@ -372,4 +372,150 @@ struct PrefetchWindowAdaptiveTests {
         }
         #expect(await coordinator.debugPrefetchCount() == 0)
     }
+
+    @Test func multiRoleScheduleUsesSlowestResolvedProfileWindow() async throws {
+        let temporaryCache = TTSRefactorFixtures.makeTemporaryAudioCache()
+        defer { temporaryCache.cleanup() }
+        let clock = ManualClock()
+        let sampleProvider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
+            if request.text.contains("快") {
+                clock.advance(0.2)
+            } else if request.text.contains("慢") {
+                clock.advance(8)
+            }
+            return .audio(TTSAudioArtifact(audioData: Self.opaqueAudioBytes, format: request.format))
+        })
+        let coordinator = makeCoordinator(cache: temporaryCache.cache, clock: clock)
+        var profileFast = makeProfile(voice: "voice-fast")
+        profileFast.id = UUID()
+        var profileSlow = makeProfile(voice: "voice-slow")
+        profileSlow.id = UUID()
+
+        // 同一协调器（同一会话）内：A 角色快（0.2s 两条样本），B 角色慢（8s 两条样本）。
+        for (prefix, profile) in [("快", profileFast), ("慢", profileSlow)] {
+            for suffix in ["一", "二"] {
+                let segment = SpeechSegment(
+                    id: "\(prefix)-\(suffix)", chapterID: "ch", sourceParagraphIndex: 0,
+                    sourceUTF16Range: NSRange(location: 0, length: 2), text: "\(prefix)\(suffix)。"
+                )
+                _ = try await coordinator.loadPlayableAudio(
+                    for: segment, profile: profile, provider: sampleProvider, sessionGeneration: 1
+                )
+            }
+        }
+
+        // 下一批 12 段全是 B 角色（慢引擎，2.5s/段）：应按 B 的 28s 缓冲扩到 12 段，
+        // 而不是沿用默认 A profile 的 8s 缓冲只调度 4 段。
+        let gate = SynthesisGate()
+        let prefetchProvider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
+            await gate.wait()
+            return .audio(TTSAudioArtifact(audioData: Self.opaqueAudioBytes, format: request.format))
+        })
+        let segments = (0..<12).map { idx in
+            SpeechSegment(
+                id: "roleB-\(idx)", chapterID: "ch", sourceParagraphIndex: idx,
+                sourceUTF16Range: NSRange(location: idx * 3, length: 2),
+                text: "多\(idx)。",
+                estimatedDuration: 2.5
+            )
+        }
+        let resolvedProfiles = Dictionary(uniqueKeysWithValues: segments.map { ($0.id, profileSlow) })
+        let resolvedProviders: [String: any TTSProvider] = Dictionary(
+            uniqueKeysWithValues: segments.map { ($0.id, prefetchProvider as any TTSProvider) }
+        )
+        await coordinator.schedulePrefetch(
+            segments: segments,
+            from: -1,
+            profile: profileFast,
+            provider: prefetchProvider,
+            sessionGeneration: 2,
+            resolvedProfiles: resolvedProfiles,
+            resolvedProviders: resolvedProviders
+        )
+        await waitUntil("混合角色实际 schedule 应按慢角色 B 拉起 12 段请求") {
+            prefetchProvider.synthesisCount == 12
+        }
+        #expect(await coordinator.debugPrefetchCount() == 12)
+        #expect(prefetchProvider.synthesisCount == 12)
+        let handles = await coordinator.debugPrefetchCompletionHandles()
+        await gate.open()
+        for handle in handles {
+            await handle.waitForCompletion()
+        }
+    }
+
+    @Test func prefetchPlanFreezesPlannedSegmentsForPinningAndScheduling() async throws {
+        let temporaryCache = TTSRefactorFixtures.makeTemporaryAudioCache()
+        defer { temporaryCache.cleanup() }
+        let clock = ManualClock()
+        let coordinator = makeCoordinator(cache: temporaryCache.cache, clock: clock)
+        let profile = makeProfile(voice: "voice-plan")
+
+        // 快引擎样本：缓冲 8s。
+        let fastProvider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
+            clock.advance(0.2)
+            return .audio(TTSAudioArtifact(audioData: Self.opaqueAudioBytes, format: request.format))
+        })
+        for suffix in ["一", "二"] {
+            let segment = SpeechSegment(
+                id: "fast-\(suffix)", chapterID: "ch", sourceParagraphIndex: 0,
+                sourceUTF16Range: NSRange(location: 0, length: 2), text: "快\(suffix)。"
+            )
+            _ = try await coordinator.loadPlayableAudio(
+                for: segment, profile: profile, provider: fastProvider, sessionGeneration: 1
+            )
+        }
+
+        // 两个各 12s 的长段：策略下限 2 段，但第一段已超过 8s 缓冲，实际计划只含第一段（钉子与调度共用）。
+        let longSegments = (0..<2).map { idx in
+            SpeechSegment(
+                id: "long-\(idx)", chapterID: "ch", sourceParagraphIndex: idx,
+                sourceUTF16Range: NSRange(location: idx * 2, length: 2),
+                text: "长段\(idx)。",
+                estimatedDuration: 12
+            )
+        }
+        let frozenPlan = await coordinator.makePrefetchPlan(for: longSegments, profile: profile)
+        #expect(frozenPlan.decision.segmentCount == 2)
+        #expect(frozenPlan.segments.map(\.id) == ["long-0"])
+
+        // 之后样本变成慢引擎（8s），新计划会变成 2 段；旧冻结计划仍只调度原 1 段，不重新计算。
+        let slowProvider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
+            clock.advance(8)
+            return .audio(TTSAudioArtifact(audioData: Self.opaqueAudioBytes, format: request.format))
+        })
+        for suffix in ["三", "四"] {
+            let segment = SpeechSegment(
+                id: "slow-\(suffix)", chapterID: "ch", sourceParagraphIndex: 0,
+                sourceUTF16Range: NSRange(location: 0, length: 2), text: "慢\(suffix)。"
+            )
+            _ = try await coordinator.loadPlayableAudio(
+                for: segment, profile: profile, provider: slowProvider, sessionGeneration: 2
+            )
+        }
+        let recomputedPlan = await coordinator.makePrefetchPlan(for: longSegments, profile: profile)
+        #expect(recomputedPlan.segments.count == 2)
+
+        let gate = SynthesisGate()
+        let planProvider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
+            await gate.wait()
+            return .audio(TTSAudioArtifact(audioData: Self.opaqueAudioBytes, format: request.format))
+        })
+        await coordinator.schedulePrefetch(
+            plan: frozenPlan,
+            profile: profile,
+            provider: planProvider,
+            sessionGeneration: 3
+        )
+        await waitUntil("冻结计划只启动原定的 1 段") {
+            planProvider.synthesisCount == 1
+        }
+        #expect(planProvider.synthesisCount == 1)
+        #expect(await coordinator.debugPrefetchCount() == 1)
+        let handles = await coordinator.debugPrefetchCompletionHandles()
+        await gate.open()
+        for handle in handles {
+            await handle.waitForCompletion()
+        }
+    }
 }

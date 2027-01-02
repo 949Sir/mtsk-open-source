@@ -430,4 +430,52 @@ struct ReadAloudSessionPrefetchQueueTests {
                 && self.lastQueuedSegmentIDs(harness.controller) == Array(ids[2...9])
         }
     }
+
+    @MainActor
+    @Test func nextChapterPrefetchPinsAndLaunchesOnlyPlannedSegments() async throws {
+        let previousPrefetch = TTSProfileStore.shared.enablePrefetch
+        TTSProfileStore.shared.enablePrefetch = true
+        defer { TTSProfileStore.shared.enablePrefetch = previousPrefetch }
+
+        let longA = String(repeating: "长", count: 49) + "。"
+        let longB = String(repeating: "远", count: 49) + "。"
+        let chapters = [
+            makeChapter(index: 0, sentences: makeWindowSentences(count: 8)),
+            makeChapter(index: 1, sentences: [longA, longB])
+        ]
+        let gate = SynthesisGate()
+        let provider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
+            if request.text.contains("长") || request.text.contains("远") {
+                await gate.wait()
+            }
+            return PR20Audio.output(request.format)
+        })
+        let profile = makeAudioProfile()
+        let harness = try Harness(profile: profile, provider: provider, chapters: chapters)
+        defer { harness.cleanup() }
+
+        startSession(harness, voiceProfile: profile)
+        await waitUntil("第一章起播") { harness.session.phase == .playing }
+        let firstIDs = harness.session.segments.map(\.id)
+        await waitUntil("首批预取完成并积累快引擎样本") {
+            self.lastQueuedSegmentIDs(harness.controller) == Array(firstIDs[1...6])
+        }
+
+        // 快引擎目标缓冲 8s；下一章两段各约 12s，决策下限虽为 2 段，但首段已超缓冲：
+        // 实际计划/钉键/调度只能包含第 1 段，不能把未调度的第 2 段钉住。
+        harness.session.seekToSegment(index: 7)
+        await waitUntil("下一章计划内的第 1 段进入 Provider") {
+            provider.requests.contains(where: { $0.text.contains("长") })
+        }
+        await waitUntilAsync("下一章第 1 段预取停在闸门") { await gate.waitingCount == 1 }
+        #expect(harness.session.debugNextChapterPinnedCacheKeyCount() == 1)
+        let handles = await harness.session.debugPrefetchCompletionHandles()
+        #expect(handles.count == 1)
+        #expect(!provider.requests.contains(where: { $0.text.contains("远") }))
+
+        await gate.open()
+        for handle in handles {
+            await handle.waitForCompletion()
+        }
+    }
 }
