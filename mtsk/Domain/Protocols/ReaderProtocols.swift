@@ -322,9 +322,74 @@ enum ReadAloudProgressSyncOutcome: Equatable, Sendable {
     case skipped
 }
 
+/// 启动数据修复/旧 ID 归一化单事务提交结果（B09 / D02）。
+enum ProgressRepairOutcome: Equatable, Sendable {
+    case repaired(ReadingProgressEntry)
+    /// 扫描后至提交前原记录已被并发修改或删除，跳过以保护最新进度。
+    case skippedConcurrentUpdate
+    /// 归一化后的目标 ID 已存在进度、分组或漫画定位记录，无法安全自动覆盖，保留双方并上报。
+    case skippedTargetConflict(targetBookID: String)
+}
+
+/// 选择性备份恢复对在线进度表的提交时合并模式（B09 / D02）。
+enum SelectiveBackupProgressMergeMode: Equatable, Sendable {
+    /// 书架资料或阅读历史占位合并：保留库内最新阅读章节、偏移与定位。
+    case shelfBook(addToShelf: Bool)
+    /// 阅读进度模块合并：仅当库内尚无有效进度或备份时间严格更新时写入。
+    case readingProgress
+}
+
+/// 选择性备份恢复提交时合并输入载荷（B09 / D02）。
+struct SelectiveBackupProgressMergeInput: Equatable, Sendable {
+    let bookID: String
+    let bookTitle: String
+    let author: String
+    let coverURL: String
+    let chapterURL: String
+    let chapterTitle: String
+    let offset: Double
+    let createdAt: Date
+    let updatedAt: Date
+    let locator: ReaderLocator?
+}
+
+/// 选择性备份恢复提交时原子合并结果（B09 / D02）。
+enum SelectiveBackupProgressMergeOutcome: Equatable, Sendable {
+    case applied(ReadingProgressEntry)
+    case skipped(current: ReadingProgressEntry)
+
+    var entry: ReadingProgressEntry {
+        switch self {
+        case .applied(let entry), .skipped(let entry):
+            return entry
+        }
+    }
+}
+
+extension ReadingProgressEntry {
+    /// 判断阅读进度条目是否包含真实章节、偏移或有效定位（排除 SQLite 为占位行补齐的全零 `ReaderLocator`）。
+    var hasMeaningfulReadingProgress: Bool {
+        if !chapterURL.isEmpty || !chapterTitle.isEmpty || offset > 0 {
+            return true
+        }
+        guard let locator else { return false }
+        return !locator.chapterURL.isEmpty
+            || !locator.chapterID.isEmpty
+            || !locator.chapterTitle.isEmpty
+            || locator.chapterIndex > 0
+            || locator.paragraphIndex > 0
+            || locator.textOffset > 0
+            || locator.scrollOffset > 0
+            || locator.pageIndex > 0
+            || locator.progressPercent > 0
+    }
+}
+
 protocol ProgressRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> ReadingProgressEntry?
     func fetchAll(limit: Int) async throws -> [ReadingProgressEntry]
+    /// 无上限读取全部进度记录（单次查询，消除先 count 再 fetchAll(limit:) 之间新增记录挤掉旧记录的窗口，B09 / D02）。
+    func fetchAllUnbounded() async throws -> [ReadingProgressEntry]
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry]
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot]
     /// 读取单本在架书籍的完整快照（供单书增量刷新使用）。
@@ -338,6 +403,17 @@ protocol ProgressRepositoryProtocol: Sendable {
     func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws
     func promoteToBookshelf(_ seed: BookshelfPromotionSeed, groupIntent: BookshelfGroupIntent, ensureBookExtra: Bool) async throws -> BookshelfPromotionResult
     func syncFromReadAloud(_ listening: ReadAloudProgressEntry) async throws -> ReadAloudProgressSyncOutcome
+    /// 单事务提交阅读进度修复或旧 ID 归一化迁移（B09 / D02）。
+    func applyProgressRepair(
+        originalBookID: String,
+        expectedOriginalUpdatedAt: Date,
+        repaired: ReadingProgressEntry
+    ) async throws -> ProgressRepairOutcome
+    /// 选择性备份恢复在提交事务内重读实时记录并按模式原子合并（B09 / D02）。
+    func mergeFromSelectiveBackup(
+        _ input: SelectiveBackupProgressMergeInput,
+        mode: SelectiveBackupProgressMergeMode
+    ) async throws -> SelectiveBackupProgressMergeOutcome
     /// 覆盖写：即使本地记录更新也换成 `entry`（恢复备份时用户选择以备份为准）。
     func saveReplacingNewer(_ entry: ReadingProgressEntry) async throws
     func remove(bookID: String) async throws
@@ -348,9 +424,13 @@ protocol ProgressRepositoryProtocol: Sendable {
 }
 
 extension ProgressRepositoryProtocol {
-    func fetchAllBookIDs() async throws -> Set<String> {
+    func fetchAllUnbounded() async throws -> [ReadingProgressEntry] {
         let limit = max(50_000, try await count())
-        return Set(try await fetchAll(limit: limit).map(\.bookID))
+        return try await fetchAll(limit: limit)
+    }
+
+    func fetchAllBookIDs() async throws -> Set<String> {
+        Set(try await fetchAllUnbounded().map(\.bookID))
     }
 
     func fetchRecentSourceUsage(limit: Int = 2_000) async throws -> [String: RecentSourceUsage] {
@@ -461,6 +541,149 @@ extension ProgressRepositoryProtocol {
         }
         try await save(synced)
         return .saved(synced)
+    }
+
+    func applyProgressRepair(
+        originalBookID: String,
+        expectedOriginalUpdatedAt: Date,
+        repaired: ReadingProgressEntry
+    ) async throws -> ProgressRepairOutcome {
+        guard let current = try await fetch(bookID: originalBookID),
+              abs(current.updatedAt.timeIntervalSince1970 - expectedOriginalUpdatedAt.timeIntervalSince1970) <= 1e-6 else {
+            return .skippedConcurrentUpdate
+        }
+        if repaired.bookID != originalBookID {
+            if try await fetch(bookID: repaired.bookID) != nil {
+                return .skippedTargetConflict(targetBookID: repaired.bookID)
+            }
+            try await saveReplacingNewer(repaired)
+            try await remove(bookID: originalBookID)
+            return .repaired(repaired)
+        }
+        try await saveReplacingNewer(repaired)
+        return .repaired(repaired)
+    }
+
+    func mergeFromSelectiveBackup(
+        _ input: SelectiveBackupProgressMergeInput,
+        mode: SelectiveBackupProgressMergeMode
+    ) async throws -> SelectiveBackupProgressMergeOutcome {
+        let existing = try await fetch(bookID: input.bookID)
+        guard let merged = Self.mergedSelectiveBackupEntry(existing: existing, input: input, mode: mode) else {
+            if let existing {
+                return .skipped(current: existing)
+            }
+            let fallback = ReadingProgressEntry(
+                bookID: input.bookID,
+                bookTitle: input.bookTitle,
+                author: input.author,
+                coverURL: input.coverURL,
+                coverLocalPath: "",
+                chapterURL: input.chapterURL,
+                chapterTitle: input.chapterTitle,
+                offset: input.offset,
+                createdAt: input.createdAt,
+                updatedAt: input.updatedAt,
+                locator: input.locator,
+                isInBookshelf: false
+            )
+            return .skipped(current: fallback)
+        }
+        try await saveReplacingNewer(merged)
+        return .applied(merged)
+    }
+
+    static func mergedSelectiveBackupEntry(
+        existing: ReadingProgressEntry?,
+        input: SelectiveBackupProgressMergeInput,
+        mode: SelectiveBackupProgressMergeMode
+    ) -> ReadingProgressEntry? {
+        func preserve(_ existingValue: String?, fallback: String) -> String {
+            guard let existingValue, !existingValue.isEmpty else { return fallback }
+            return existingValue
+        }
+
+        switch mode {
+        case .shelfBook(let addToShelf):
+            guard let existing else {
+                return ReadingProgressEntry(
+                    bookID: input.bookID,
+                    bookTitle: input.bookTitle,
+                    author: input.author,
+                    coverURL: input.coverURL,
+                    coverLocalPath: "",
+                    chapterURL: "",
+                    chapterTitle: "",
+                    offset: 0,
+                    createdAt: input.createdAt,
+                    updatedAt: addToShelf ? Date(timeIntervalSince1970: 0) : input.updatedAt,
+                    locator: nil,
+                    isInBookshelf: addToShelf
+                )
+            }
+            let mergedTitle = preserve(existing.bookTitle, fallback: input.bookTitle)
+            let mergedAuthor = preserve(existing.author, fallback: input.author)
+            let mergedCover = preserve(existing.coverURL, fallback: input.coverURL)
+            let needsDisplayFill = (mergedTitle != existing.bookTitle)
+                || (mergedAuthor != existing.author)
+                || (mergedCover != existing.coverURL)
+            if addToShelf {
+                guard !existing.isInBookshelf || needsDisplayFill else { return nil }
+                return ReadingProgressEntry(
+                    bookID: existing.bookID,
+                    bookTitle: mergedTitle,
+                    author: mergedAuthor,
+                    coverURL: mergedCover,
+                    coverLocalPath: existing.coverLocalPath,
+                    chapterURL: existing.chapterURL,
+                    chapterTitle: existing.chapterTitle,
+                    offset: existing.offset,
+                    createdAt: existing.createdAt,
+                    updatedAt: existing.updatedAt,
+                    locator: existing.locator,
+                    isInBookshelf: true
+                )
+            }
+            let canAdvanceTime = !existing.isInBookshelf
+                && input.updatedAt > existing.updatedAt
+                && !existing.hasMeaningfulReadingProgress
+            guard needsDisplayFill || canAdvanceTime else { return nil }
+            return ReadingProgressEntry(
+                bookID: existing.bookID,
+                bookTitle: mergedTitle,
+                author: mergedAuthor,
+                coverURL: mergedCover,
+                coverLocalPath: existing.coverLocalPath,
+                chapterURL: existing.chapterURL,
+                chapterTitle: existing.chapterTitle,
+                offset: existing.offset,
+                createdAt: min(existing.createdAt, input.createdAt),
+                updatedAt: canAdvanceTime ? input.updatedAt : existing.updatedAt,
+                locator: existing.locator,
+                isInBookshelf: existing.isInBookshelf
+            )
+
+        case .readingProgress:
+            if let existing,
+               existing.hasMeaningfulReadingProgress,
+               existing.updatedAt >= input.updatedAt {
+                return nil
+            }
+            return ReadingProgressEntry(
+                bookID: input.bookID,
+                bookTitle: preserve(existing?.bookTitle, fallback: input.bookTitle),
+                author: preserve(existing?.author, fallback: input.author),
+                coverURL: preserve(existing?.coverURL, fallback: input.coverURL),
+                coverLocalPath: existing?.coverLocalPath ?? "",
+                chapterURL: input.chapterURL,
+                chapterTitle: input.chapterTitle,
+                offset: input.offset,
+                createdAt: existing?.createdAt ?? input.createdAt,
+                updatedAt: input.updatedAt,
+                locator: input.locator,
+                isInBookshelf: existing?.isInBookshelf ?? false
+            )
+        }
     }
 
     static func mergedPromotedEntry(

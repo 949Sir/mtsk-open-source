@@ -532,20 +532,37 @@ struct SanitizeReadingDataUseCase {
     /// startup is not blocked by a potentially large cache cleanup.
     func executeCriticalProgressRepairs() async -> Int {
         do {
-            let progressLimit = max(try await progressRepository.count(), 1)
-            let progressEntries = try await progressRepository.fetchAll(limit: progressLimit)
+            let progressEntries = try await progressRepository.fetchAllUnbounded()
             var repairedCount = 0
+            var conflictCount = 0
 
             for entry in progressEntries {
                 guard let repairedEntry = ReadingDataHealth.sanitizedProgressEntry(for: entry),
                       repairedEntry != entry else {
                     continue
                 }
-                try await progressRepository.save(repairedEntry)
-                if repairedEntry.bookID != entry.bookID {
-                    try await progressRepository.remove(bookID: entry.bookID)
+                let outcome = try await progressRepository.applyProgressRepair(
+                    originalBookID: entry.bookID,
+                    expectedOriginalUpdatedAt: entry.updatedAt,
+                    repaired: repairedEntry
+                )
+                switch outcome {
+                case .repaired:
+                    repairedCount += 1
+                case .skippedConcurrentUpdate:
+                    break
+                case .skippedTargetConflict:
+                    conflictCount += 1
                 }
-                repairedCount += 1
+            }
+            if conflictCount > 0 {
+                let conflicts = conflictCount
+                await MainActor.run {
+                    logger.log(
+                        "critical reading progress repair skipped \(conflicts) conflicting legacy ID migration(s)",
+                        category: "storage"
+                    )
+                }
             }
             return repairedCount
         } catch {
@@ -593,9 +610,9 @@ struct SanitizeReadingDataUseCase {
                 await markCacheSanitizeCompleted?()
             }
 
-            let progressLimit = max(try await progressRepository.count(), 1)
-            let progressEntries = try await progressRepository.fetchAll(limit: progressLimit)
+            let progressEntries = try await progressRepository.fetchAllUnbounded()
             var repairedProgressCount = 0
+            var conflictProgressCount = 0
 
             for entry in progressEntries {
                 guard ReadingDataHealth.needsProgressRepair(entry),
@@ -603,11 +620,19 @@ struct SanitizeReadingDataUseCase {
                     continue
                 }
 
-                try await progressRepository.save(repairedEntry)
-                if repairedEntry.bookID != entry.bookID {
-                    try await progressRepository.remove(bookID: entry.bookID)
+                let outcome = try await progressRepository.applyProgressRepair(
+                    originalBookID: entry.bookID,
+                    expectedOriginalUpdatedAt: entry.updatedAt,
+                    repaired: repairedEntry
+                )
+                switch outcome {
+                case .repaired:
+                    repairedProgressCount += 1
+                case .skippedConcurrentUpdate:
+                    break
+                case .skippedTargetConflict:
+                    conflictProgressCount += 1
                 }
-                repairedProgressCount += 1
             }
 
             let report = ReadingDataCleanupReport(
@@ -616,13 +641,14 @@ struct SanitizeReadingDataUseCase {
                 removedCacheCount: removedDirtyCacheCount
             )
 
-            if report.hasChanges {
+            if report.hasChanges || conflictProgressCount > 0 {
                 let sanitizedProgressCount = repairedProgressCount
                 let sanitizedCacheCount = removedCacheRowCount
                 let migratedCacheCount = repairedCacheCount
+                let conflicts = conflictProgressCount
                 await MainActor.run {
                     logger.log(
-                        "reading data sanitized: progress=\(sanitizedProgressCount), migratedCache=\(migratedCacheCount), removedCache=\(sanitizedCacheCount)",
+                        "reading data sanitized: progress=\(sanitizedProgressCount), conflicts=\(conflicts), migratedCache=\(migratedCacheCount), removedCache=\(sanitizedCacheCount)",
                         category: "storage"
                     )
                 }

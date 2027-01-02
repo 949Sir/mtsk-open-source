@@ -165,6 +165,13 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         return rows.map(Self.makeProgressEntry(from:))
     }
 
+    func fetchAllUnbounded() async throws -> [ReadingProgressEntry] {
+        let rows = try await database.query(
+            "SELECT * FROM reading_progress ORDER BY updated_at DESC;"
+        )
+        return rows.map(Self.makeProgressEntry(from:))
+    }
+
     func fetchRecentSourceUsage(limit: Int = 2_000) async throws -> [String: RecentSourceUsage] {
         let safeLimit = max(1, limit)
         let rows = try await database.query(
@@ -534,6 +541,194 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             return .saved(synced)
         }
         if case .saved = outcome {
+            await didSave?()
+        }
+        return outcome
+    }
+
+    func applyProgressRepair(
+        originalBookID: String,
+        expectedOriginalUpdatedAt: Date,
+        repaired: ReadingProgressEntry
+    ) async throws -> ProgressRepairOutcome {
+        let expectedTimestamp = expectedOriginalUpdatedAt.timeIntervalSince1970
+        let outcome = try await database.withTransaction { db -> ProgressRepairOutcome in
+            let currentRows = try db.query(
+                "SELECT id, updated_at FROM reading_progress WHERE id = ? OR book_id = ? LIMIT 1;",
+                bindings: [.text(originalBookID), .text(originalBookID)]
+            )
+            guard let currentRow = currentRows.first,
+                  abs(currentRow.double("updated_at") - expectedTimestamp) <= 1e-6 else {
+                return .skippedConcurrentUpdate
+            }
+            let actualRowID = currentRow.string("id")
+
+            if repaired.bookID != originalBookID || repaired.bookID != actualRowID {
+                let targetProgress = try db.query(
+                    "SELECT 1 AS hit FROM reading_progress WHERE (id = ? OR book_id = ?) AND id != ? LIMIT 1;",
+                    bindings: [.text(repaired.bookID), .text(repaired.bookID), .text(actualRowID)]
+                )
+                let targetExtra = try db.query(
+                    "SELECT 1 AS hit FROM book_extra WHERE book_id = ? LIMIT 1;",
+                    bindings: [.text(repaired.bookID)]
+                )
+                let targetComic = try db.query(
+                    "SELECT 1 AS hit FROM comic_reading_progress WHERE book_id = ? LIMIT 1;",
+                    bindings: [.text(repaired.bookID)]
+                )
+                let targetReadAloud = try db.query(
+                    "SELECT 1 AS hit FROM read_aloud_progress WHERE book_id = ? LIMIT 1;",
+                    bindings: [.text(repaired.bookID)]
+                )
+                if !targetProgress.isEmpty || !targetExtra.isEmpty || !targetComic.isEmpty || !targetReadAloud.isEmpty {
+                    return .skippedTargetConflict(targetBookID: repaired.bookID)
+                }
+
+                // 目标主表无占用：先清理目标键可能残留的孤儿目录摘要与旧墓碑，再整批原子迁移。
+                try db.execute("DELETE FROM bookshelf_catalog_summary WHERE book_id = ?;", bindings: [.text(repaired.bookID)])
+                try db.execute("DELETE FROM read_aloud_tombstones WHERE book_id = ?;", bindings: [.text(repaired.bookID)])
+
+                let insertStmt = makeProgressInsertStatement(from: repaired, policy: .insertOnly)
+                try db.execute(insertStmt.sql, bindings: insertStmt.bindings)
+
+                let sourceIDsToMigrate = Array(Set([originalBookID, actualRowID])).filter { $0 != repaired.bookID }
+                let decoder = JSONDecoder()
+                let encoder = JSONEncoder()
+                for legacyID in sourceIDsToMigrate {
+                    let migrateBindings: [SQLiteValue] = [.text(repaired.bookID), .text(legacyID)]
+                    try db.execute("UPDATE book_extra SET book_id = ? WHERE book_id = ?;", bindings: migrateBindings)
+                    try db.execute("UPDATE comic_reading_progress SET book_id = ? WHERE book_id = ?;", bindings: migrateBindings)
+                    try db.execute("UPDATE read_aloud_progress SET book_id = ? WHERE book_id = ?;", bindings: migrateBindings)
+                    try db.execute("UPDATE bookshelf_catalog_summary SET book_id = ? WHERE book_id = ?;", bindings: migrateBindings)
+                    try db.execute("UPDATE book_annotations SET book_id = ? WHERE book_id = ?;", bindings: migrateBindings)
+
+                    // bookmarks.id 内嵌 bookID，迁移时必须同步重建主键以保持 exists/remove 一致。
+                    let bookmarkRows = try db.query(
+                        "SELECT id, chapter_url, utf16_offset FROM bookmarks WHERE book_id = ?;",
+                        bindings: [.text(legacyID)]
+                    )
+                    for bm in bookmarkRows {
+                        let oldBMID = bm.string("id")
+                        let offset = Int(bm.optionalInteger("utf16_offset") ?? Int64(BookmarkContentAnchor.unresolved))
+                        let newBMID = BookmarkEntry.id(
+                            bookID: repaired.bookID,
+                            chapterURL: bm.string("chapter_url"),
+                            utf16Offset: offset
+                        )
+                        try db.execute(
+                            "UPDATE OR IGNORE bookmarks SET id = ?, book_id = ? WHERE id = ?;",
+                            bindings: [.text(newBMID), .text(repaired.bookID), .text(oldBMID)]
+                        )
+                        if newBMID != oldBMID {
+                            try db.execute(
+                                "DELETE FROM bookmarks WHERE id = ? AND book_id = ?;",
+                                bindings: [.text(oldBMID), .text(legacyID)]
+                            )
+                        }
+                    }
+
+                    // comic_chapter_manifest.id 与 manifest_json 均内嵌 bookID，迁移时同步重建键与载荷。
+                    let manifestRows = try db.query(
+                        "SELECT id, source_id, chapter_url, manifest_json FROM comic_chapter_manifest WHERE book_id = ?;",
+                        bindings: [.text(legacyID)]
+                    )
+                    for row in manifestRows {
+                        let oldManifestID = row.string("id")
+                        let sourceID = row.string("source_id")
+                        let chapterURL = row.string("chapter_url")
+                        let rawJSON = row.string("manifest_json")
+                        let newManifestID = SQLiteComicManifestRepository.manifestID(
+                            sourceID: sourceID,
+                            chapterURL: chapterURL,
+                            bookID: repaired.bookID
+                        )
+                        let migratedJSON: String
+                        if let decoded = try? decoder.decode(ComicChapterManifest.self, from: Data(rawJSON.utf8)) {
+                            let rebuilt = ComicChapterManifest(
+                                bookID: repaired.bookID,
+                                sourceID: decoded.sourceID,
+                                chapterID: decoded.chapterID,
+                                chapterURL: decoded.chapterURL,
+                                chapterIndex: decoded.chapterIndex,
+                                title: decoded.title,
+                                revision: decoded.revision,
+                                pages: decoded.pages,
+                                decodeScript: decoded.decodeScript,
+                                decodeNativeDecoder: decoded.decodeNativeDecoder,
+                                displayHintRaw: decoded.displayHintRaw,
+                                blocks: decoded.blocks,
+                                fetchedAt: decoded.fetchedAt,
+                                finalURL: decoded.finalURL
+                            )
+                            migratedJSON = (try? encoder.encode(rebuilt)).flatMap { String(bytes: $0, encoding: .utf8) } ?? rawJSON
+                        } else {
+                            migratedJSON = rawJSON
+                        }
+                        try db.execute(
+                            "UPDATE OR IGNORE comic_chapter_manifest SET id = ?, book_id = ?, manifest_json = ? WHERE id = ?;",
+                            bindings: [.text(newManifestID), .text(repaired.bookID), .text(migratedJSON), .text(oldManifestID)]
+                        )
+                        if newManifestID != oldManifestID {
+                            try db.execute(
+                                "DELETE FROM comic_chapter_manifest WHERE id = ? AND book_id = ?;",
+                                bindings: [.text(oldManifestID), .text(legacyID)]
+                            )
+                        }
+                    }
+
+                    try db.execute(
+                        "DELETE FROM reading_progress WHERE id = ? OR book_id = ?;",
+                        bindings: [.text(legacyID), .text(legacyID)]
+                    )
+                }
+                return .repaired(repaired)
+            }
+
+            let stmt = makeProgressInsertStatement(from: repaired, policy: .restore)
+            try db.execute(stmt.sql, bindings: stmt.bindings)
+            return .repaired(repaired)
+        }
+        if case .repaired = outcome {
+            await didSave?()
+        }
+        return outcome
+    }
+
+    func mergeFromSelectiveBackup(
+        _ input: SelectiveBackupProgressMergeInput,
+        mode: SelectiveBackupProgressMergeMode
+    ) async throws -> SelectiveBackupProgressMergeOutcome {
+        let outcome = try await database.withTransaction { db -> SelectiveBackupProgressMergeOutcome in
+            let existingRows = try db.query(
+                "SELECT * FROM reading_progress WHERE id = ? LIMIT 1;",
+                bindings: [.text(input.bookID)]
+            )
+            let existing = existingRows.first.map(Self.makeProgressEntry(from:))
+            guard let merged = Self.mergedSelectiveBackupEntry(existing: existing, input: input, mode: mode) else {
+                if let existing {
+                    return .skipped(current: existing)
+                }
+                let fallback = ReadingProgressEntry(
+                    bookID: input.bookID,
+                    bookTitle: input.bookTitle,
+                    author: input.author,
+                    coverURL: input.coverURL,
+                    coverLocalPath: "",
+                    chapterURL: input.chapterURL,
+                    chapterTitle: input.chapterTitle,
+                    offset: input.offset,
+                    createdAt: input.createdAt,
+                    updatedAt: input.updatedAt,
+                    locator: input.locator,
+                    isInBookshelf: false
+                )
+                return .skipped(current: fallback)
+            }
+            let stmt = makeProgressInsertStatement(from: merged, policy: .restore)
+            try db.execute(stmt.sql, bindings: stmt.bindings)
+            return .applied(merged)
+        }
+        if case .applied = outcome {
             await didSave?()
         }
         return outcome

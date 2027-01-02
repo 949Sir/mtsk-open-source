@@ -224,6 +224,10 @@ private actor CountingProgressRepository: ProgressRepositoryProtocol {
         fetchAllCount += 1
         return try await base.fetchAll(limit: limit)
     }
+    func fetchAllUnbounded() async throws -> [ReadingProgressEntry] {
+        fetchAllCount += 1
+        return try await base.fetchAllUnbounded()
+    }
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] { try await base.fetchBookshelf(limit: limit) }
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] { try await base.fetchBookshelfProgress(limit: limit) }
     func save(_ entry: ReadingProgressEntry) async throws { try await base.save(entry) }
@@ -243,6 +247,23 @@ private actor CountingProgressRepository: ProgressRepositoryProtocol {
     }
     func syncFromReadAloud(_ listening: ReadAloudProgressEntry) async throws -> ReadAloudProgressSyncOutcome {
         try await base.syncFromReadAloud(listening)
+    }
+    func applyProgressRepair(
+        originalBookID: String,
+        expectedOriginalUpdatedAt: Date,
+        repaired: ReadingProgressEntry
+    ) async throws -> ProgressRepairOutcome {
+        try await base.applyProgressRepair(
+            originalBookID: originalBookID,
+            expectedOriginalUpdatedAt: expectedOriginalUpdatedAt,
+            repaired: repaired
+        )
+    }
+    func mergeFromSelectiveBackup(
+        _ input: SelectiveBackupProgressMergeInput,
+        mode: SelectiveBackupProgressMergeMode
+    ) async throws -> SelectiveBackupProgressMergeOutcome {
+        try await base.mergeFromSelectiveBackup(input, mode: mode)
     }
     func saveReplacingNewer(_ entry: ReadingProgressEntry) async throws {
         saveReplacingNewerCount += 1
