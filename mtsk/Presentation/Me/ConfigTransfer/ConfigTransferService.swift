@@ -328,6 +328,17 @@ struct ConfigTransferImportResult: Sendable {
 enum ConfigTransferService {
     static let defaultsUserInfoKey = "defaults"
     static let writtenKeysUserInfoKey = "writtenKeys"
+    static let selectedKeysUserInfoKey = "selectedKeys"
+    static let unselectedKeysUserInfoKey = "unselectedKeys"
+    static let isRevertUserInfoKey = "isRevert"
+    static let restoredSystemPitchUserInfoKey = "restoredSystemPitch"
+    /// 撤销快照内部键：记录导入 `tr_speechPitch` 前新版系统语音 profile 的音调（含 `nil`），
+    /// 绝不写入 `UserDefaults`，仅在 `revert` 时精确还原持久化与存活的 `TTSProfileStore`。
+    static let legacySystemPitchUndoSnapshotKey = "com.mtsk.tts.config_transfer.undo_system_pitch.v1"
+
+    static func visibleUndoCount(_ undoSnapshot: [String: ConfigTransferValue?]) -> Int {
+        undoSnapshot.keys.filter { $0 != Self.legacySystemPitchUndoSnapshotKey }.count
+    }
 
     /// 读取本机当前配置，只包含已经存在（用户真正设过）的键。
     static func collectCurrent(
@@ -612,6 +623,11 @@ enum ConfigTransferService {
 
         var undo: [String: ConfigTransferValue?] = [:]
         var writtenKeys: Set<String> = []
+        let selectedTargetKeys = Set(targets.map(\.item.key))
+        let unselectedKeys = Set(entries.map(\.item.key)).subtracting(selectedTargetKeys)
+        let suppressesLegacySpeechRateMigration =
+            selectedTargetKeys.contains("com.mtsk.readaloud.playback_rate")
+            || unselectedKeys.contains("com.mtsk.readaloud.playback_rate")
         var written = 0
         var skipped = 0
 
@@ -682,12 +698,19 @@ enum ConfigTransferService {
                 continue
             }
             undo[entry.item.key] = current
-            // 若旧包仅含 tr_speechRate（未显式携带新版 playback_rate），导入通知会迁移派生出新版键；记录原值以便撤销时完整回退。
+            // 若旧包仅含 tr_speechRate（且同包未包含新版 playback_rate），导入通知会迁移派生出新版键；记录原值以便撤销时完整回退。
             if entry.item.key == "tr_speechRate",
-               !targets.contains(where: { $0.item.key == "com.mtsk.readaloud.playback_rate" }),
+               !suppressesLegacySpeechRateMigration,
                !undo.keys.contains("com.mtsk.readaloud.playback_rate") {
                 undo["com.mtsk.readaloud.playback_rate"] = defaults.object(forKey: "com.mtsk.readaloud.playback_rate")
                     .flatMap(ConfigTransferValue.init(rawObject:))
+            }
+            // 若写入了旧键 tr_speechPitch，导入通知会修改新版系统语音 profile 音调；快照导入前新版音调（含 nil），
+            // 避免撤销时因旧键原本缺失而把用户导入前保存的新版音调误清为 nil。
+            if entry.item.key == "tr_speechPitch",
+               !undo.keys.contains(Self.legacySystemPitchUndoSnapshotKey) {
+                let previousPitch = TTSProfileStore.persistedSystemPitch(in: defaults)
+                undo[Self.legacySystemPitchUndoSnapshotKey] = previousPitch.map { .double($0) }
             }
             entry.value.write(to: defaults, forKey: entry.item.key)
             writtenKeys.insert(entry.item.key)
@@ -711,7 +734,9 @@ enum ConfigTransferService {
                 object: nil,
                 userInfo: [
                     defaultsUserInfoKey: defaults,
-                    writtenKeysUserInfoKey: writtenKeys
+                    writtenKeysUserInfoKey: writtenKeys,
+                    selectedKeysUserInfoKey: selectedTargetKeys,
+                    unselectedKeysUserInfoKey: unselectedKeys
                 ]
             )
         }
@@ -724,7 +749,17 @@ enum ConfigTransferService {
         if undoSnapshot.keys.contains(where: Self.isWebDAVAccountSetting) {
             WebDAVCredentialStore.rememberLegacyScope(in: defaults)
         }
-        for (key, value) in undoSnapshot where key != "webdav.autoSync" {
+        let hasSystemPitchSnapshot = undoSnapshot.keys.contains(Self.legacySystemPitchUndoSnapshotKey)
+        let restoredSystemPitch: Double? = {
+            guard let raw = undoSnapshot[Self.legacySystemPitchUndoSnapshotKey] else { return nil }
+            if case .double(let value) = raw, value.isFinite {
+                return value
+            }
+            return nil
+        }()
+
+        for (key, value) in undoSnapshot
+        where key != "webdav.autoSync" && key != Self.legacySystemPitchUndoSnapshotKey {
             if key == ICloudBackupController.selectedItemsKey {
                 if case .data(let rawData) = value,
                    let previousItems = try? JSONDecoder().decode([String].self, from: rawData) {
@@ -747,16 +782,24 @@ enum ConfigTransferService {
                 defaults.removeObject(forKey: "webdav.autoSync")
             }
         }
+        if hasSystemPitchSnapshot {
+            TTSProfileStore.restorePersistedSystemPitch(restoredSystemPitch, in: defaults)
+        }
         defaults.synchronize()
         if !undoSnapshot.isEmpty {
-            let revertedKeys = Set(undoSnapshot.keys)
+            let revertedKeys = Set(undoSnapshot.keys.filter { $0 != Self.legacySystemPitchUndoSnapshotKey })
+            var userInfo: [AnyHashable: Any] = [
+                defaultsUserInfoKey: defaults,
+                writtenKeysUserInfoKey: revertedKeys,
+                isRevertUserInfoKey: true
+            ]
+            if hasSystemPitchSnapshot {
+                userInfo[restoredSystemPitchUserInfoKey] = restoredSystemPitch ?? NSNull()
+            }
             NotificationCenter.default.post(
                 name: .appConfigurationDidImport,
                 object: nil,
-                userInfo: [
-                    defaultsUserInfoKey: defaults,
-                    writtenKeysUserInfoKey: revertedKeys
-                ]
+                userInfo: userInfo
             )
         }
     }

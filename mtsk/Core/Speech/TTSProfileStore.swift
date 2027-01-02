@@ -50,7 +50,7 @@ final class TTSProfileStore: ObservableObject {
     /// 逐条解码已存配置。
     /// - Returns: nil 表示整份数据不可读（损坏 / 不是数组）；否则返回成功解码的条目与
     ///   未能识别的原始 JSON 条目。未识别条目必须原样保留，后续写盘时合并写回。
-    private static func decodeStoredProfilesLossy(
+    private nonisolated static func decodeStoredProfilesLossy(
         _ data: Data
     ) -> (profiles: [TTSProviderProfile], unknownEntries: [Any])? {
         guard let object = try? JSONSerialization.jsonObject(with: data),
@@ -408,6 +408,47 @@ final class TTSProfileStore: ObservableObject {
         }
     }
 
+    /// 读取持久化在 `com.mtsk.tts.profiles.v2` 中的系统语音音调（未配置或未持久化时为 `nil`）。
+    nonisolated static func persistedSystemPitch(in defaults: UserDefaults) -> Double? {
+        guard let data = defaults.data(forKey: Key.profiles),
+              let decoded = decodeStoredProfilesLossy(data),
+              let system = decoded.profiles.first(where: { $0.kind == .system }) else {
+            return nil
+        }
+        return system.synthesisOptions.pitch
+    }
+
+    /// 精确还原持久化在 `com.mtsk.tts.profiles.v2` 中的系统语音音调（支持还原为 `nil`），
+    /// 原样保留其余配置与未知条目；磁盘原文不可读时不覆写。
+    nonisolated static func restorePersistedSystemPitch(_ pitch: Double?, in defaults: UserDefaults) {
+        guard let data = defaults.data(forKey: Key.profiles),
+              var decoded = decodeStoredProfilesLossy(data),
+              let systemIndex = decoded.profiles.firstIndex(where: { $0.kind == .system }) else {
+            return
+        }
+        guard decoded.profiles[systemIndex].synthesisOptions.pitch != pitch else { return }
+        decoded.profiles[systemIndex].synthesisOptions.pitch = pitch
+        guard let knownData = try? JSONEncoder().encode(decoded.profiles),
+              let knownArray = try? JSONSerialization.jsonObject(with: knownData) as? [Any] else {
+            return
+        }
+        let merged = knownArray + decoded.unknownEntries
+        guard let encoded = try? JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys]) else {
+            return
+        }
+        defaults.set(encoded, forKey: Key.profiles)
+    }
+
+    private func restoreSystemProfilePitch(_ pitch: Double?) {
+        guard let systemIndex = profiles.firstIndex(where: { $0.kind == .system }) else { return }
+        var updated = profiles
+        updated[systemIndex].synthesisOptions.pitch = pitch
+        suppressSessionSync = true
+        profiles = updated
+        suppressSessionSync = false
+        syncActiveProfileToSession(forceReconfigure: true)
+    }
+
     private func installConfigTransferObservers() {
         // Core 层不直接依赖 Presentation/ConfigTransferService，沿用协议通知名与 userInfo 键。
         let importObserver = NotificationCenter.default.addObserver(
@@ -417,13 +458,42 @@ final class TTSProfileStore: ObservableObject {
         ) { [weak self] notification in
             let targetDefaults = notification.userInfo?["defaults"] as? UserDefaults
             let writtenKeys = notification.userInfo?["writtenKeys"] as? Set<String>
+            let selectedKeys = notification.userInfo?["selectedKeys"] as? Set<String>
+            let unselectedKeys = notification.userInfo?["unselectedKeys"] as? Set<String>
+            let isRevert = (notification.userInfo?["isRevert"] as? Bool) == true
+            let rawRestoredSystemPitch = notification.userInfo?["restoredSystemPitch"]
+            let hasRestoredSystemPitch = rawRestoredSystemPitch != nil
+            let restoredSystemPitch: Double? = {
+                guard let raw = rawRestoredSystemPitch else { return nil }
+                if raw is NSNull { return nil }
+                if let value = raw as? Double, value.isFinite { return value }
+                if let number = raw as? NSNumber, number.doubleValue.isFinite { return number.doubleValue }
+                return nil
+            }()
             MainActor.assumeIsolated {
                 guard let self, targetDefaults == nil || targetDefaults === self.defaults else { return }
                 self.reloadPreferencesFromDefaults()
+                if hasRestoredSystemPitch {
+                    self.restoreSystemProfilePitch(restoredSystemPitch)
+                }
+                if isRevert {
+                    self.pendingMigratedPlaybackRate = nil
+                    self.pendingMigratedPlaybackRateOverridesExisting = false
+                }
                 if let writtenKeys {
+                    // 区分「显式选中 / 用户取消勾选保护的新版键」与「实际写入键」：
+                    // - 同值新版倍速键虽未进入 writtenKeys，仍优先于旧 tr_speechRate；
+                    // - 用户取消勾选的新版倍速键同样不得被旧 tr_speechRate 侧写覆盖；
+                    // - 撤销操作已按快照还原 UserDefaults，不再由旧 tr_speechRate 再次派生覆盖。
+                    let explicitOrProtectedKeys = writtenKeys
+                        .union(selectedKeys ?? [])
+                        .union(unselectedKeys ?? [])
                     var legacySpeechKeys = Set(writtenKeys.filter { $0.hasPrefix("tr_speech") })
-                    if writtenKeys.contains(Key.readAloudPlaybackRate) {
+                    if isRevert || explicitOrProtectedKeys.contains(Key.readAloudPlaybackRate) {
                         legacySpeechKeys.remove(Key.legacySpeechRate)
+                    }
+                    if hasRestoredSystemPitch {
+                        legacySpeechKeys.remove(Key.legacySpeechPitch)
                     }
                     if !legacySpeechKeys.isEmpty {
                         self.restoreLegacySpeechSettings(keys: legacySpeechKeys)
