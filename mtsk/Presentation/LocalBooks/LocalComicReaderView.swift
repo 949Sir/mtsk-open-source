@@ -619,6 +619,9 @@ struct LocalComicReaderView: View {
     @State private var isVisible = false
     @State private var isClosing = false
     @State private var autosaveTask: Task<Void, Never>?
+    /// 仅在同一阅读会话已至少成功落盘一次后，才允许后续后台/退出跳过相同坐标的冗余写盘，
+    /// 避免“读在线书后重开本地漫画同页”被本地书库误判为已是最新书而漏刷 `lastReadAt`。
+    @State private var hasPersistedInSession = false
 
     var body: some View {
         ZStack {
@@ -657,6 +660,7 @@ struct LocalComicReaderView: View {
         .onAppear {
             isClosing = false
             isVisible = true
+            hasPersistedInSession = false
             LocalReaderPresentationState.shared.begin()
             viewModel?.activateActualReadingSessionIfNeeded()
             syncReadingSession()
@@ -767,13 +771,15 @@ struct LocalComicReaderView: View {
                   let format else { return }
             let effectiveLocator = viewModel.locatorForSave() ?? locator
             let latestBook = library.books.first(where: { $0.id == book.id }) ?? book
-            _ = await format.persist(
+            let shouldSkipUnchanged = hasPersistedInSession
+            let ok = await format.persist(
                 effectiveLocator,
                 book: latestBook,
                 library: library,
                 refreshShelf: false,
-                skipRedundantDiskWriteIfUnchanged: true
+                skipRedundantDiskWriteIfUnchanged: shouldSkipUnchanged
             )
+            if ok { hasPersistedInSession = true }
         }
     }
 
@@ -781,14 +787,16 @@ struct LocalComicReaderView: View {
         guard let viewModel, viewModel.canRecordActualReadingProgressSave,
               let locator = viewModel.locatorForSave(), let format else { return }
         let latestBook = library.books.first(where: { $0.id == book.id }) ?? book
+        let shouldSkipUnchanged = skipRedundantDiskWriteIfUnchanged && hasPersistedInSession
         Task {
-            await format.persist(
+            let ok = await format.persist(
                 locator,
                 book: latestBook,
                 library: library,
                 refreshShelf: refreshShelf,
-                skipRedundantDiskWriteIfUnchanged: skipRedundantDiskWriteIfUnchanged
+                skipRedundantDiskWriteIfUnchanged: shouldSkipUnchanged
             )
+            if ok { hasPersistedInSession = true }
         }
     }
 

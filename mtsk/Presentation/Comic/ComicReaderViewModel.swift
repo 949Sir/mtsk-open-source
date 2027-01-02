@@ -279,12 +279,23 @@ final class ComicReaderViewModel: ObservableObject {
         actualReadingGate.invalidate()
     }
 
-    /// 仅当当前可见目标页已真实显示非空漫画图片时确认「实际阅读」并立即记录。
+    /// 仅当目标页已真实显示非空漫画图片时登记确认态；
+    /// 滚动模式下相邻页常在成为主可见页前就已完成解码，必须先记入 `displayedPageKeys`，
+    /// 待其滑入主视口（`reportVisiblePosition`）时立即放行推进，但非当前主可见页不提前抢占阅读位置。
     @discardableResult
     func confirmDisplayedImage(chapterIndex: Int, pageIndex: Int, eventTime: Date = Date()) -> Bool {
-        guard chapterIndex == currentChapterIndex,
-              pageIndex == currentPageIndex,
-              let manifest = manifests[chapterIndex] else { return false }
+        guard let manifest = manifests[chapterIndex],
+              manifest.pages.indices.contains(pageIndex) else { return false }
+        let isCurrent = (chapterIndex == currentChapterIndex && pageIndex == currentPageIndex)
+        let progress = isCurrent ? Float(LocalComicPosition.clampUnit(Double(self.progressInPage))) : 0
+        _ = confirmationTracker.confirmDisplayedImage(
+            chapterIndex: chapterIndex,
+            pageIndex: pageIndex,
+            pageCount: max(manifest.pages.count, 1),
+            pageOffset: Double(progress),
+            isCurrentVisible: isCurrent
+        )
+        guard isCurrent else { return false }
         let wasConfirmed = actualReadingGate.hasConfirmedActualReading
         guard let confirmedTime = actualReadingGate.confirmActualReading(eventTime: eventTime) else { return false }
         LastActualReadingStore.shared.record(
@@ -295,15 +306,8 @@ final class ComicReaderViewModel: ObservableObject {
             lastReadAt: confirmedTime,
             source: .actualReading
         )
-        let progress = Float(LocalComicPosition.clampUnit(Double(self.progressInPage)))
         let confirmedPositionChanged = confirmedPageLocator?.chapterIndex != chapterIndex
             || confirmedPageLocator?.pageIndex != pageIndex
-        _ = confirmationTracker.confirmDisplayedImage(
-            chapterIndex: chapterIndex,
-            pageIndex: pageIndex,
-            pageCount: max(manifest.pages.count, 1),
-            pageOffset: Double(progress)
-        )
         confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: pageIndex, progressInPage: progress)
         if !wasConfirmed || confirmedPositionChanged {
             publishProgress()
@@ -708,6 +712,17 @@ final class ComicReaderViewModel: ObservableObject {
             pageCount: max(manifest.pages.count, 1),
             pageOffset: Double(visibleProgress)
         ) {
+            if !actualReadingGate.hasConfirmedActualReading,
+               let confirmedTime = actualReadingGate.confirmActualReading(eventTime: Date()) {
+                LastActualReadingStore.shared.record(
+                    bookID: manifest.bookID,
+                    sourceID: recordsLocalReading ? "" : manifest.sourceID,
+                    mediaKind: "comic",
+                    isLocal: recordsLocalReading,
+                    lastReadAt: confirmedTime,
+                    source: .actualReading
+                )
+            }
             confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: visiblePage,
                                                progressInPage: visibleProgress)
         }

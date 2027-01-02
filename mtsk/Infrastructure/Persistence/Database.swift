@@ -704,6 +704,12 @@ actor Database {
 
             // D09：仅添加经查询计划与读写对照实测有收益的 3 个索引（幂等，旧库升级无损兼容）。
             if try migrationApplied(dataAccessQueryIndexesMigrationID, dbPointer: dbPointer) == false {
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "chapter_cache",
+                    column: "last_access_at",
+                    definition: "REAL NOT NULL DEFAULT 0"
+                )
                 try execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_reading_progress_updated

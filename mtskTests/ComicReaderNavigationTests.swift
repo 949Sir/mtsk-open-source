@@ -639,6 +639,15 @@ final class ComicReaderNavigationTests: XCTestCase {
         XCTAssertEqual(viewModel.locatorForSave()?.pageIndex, 4)
         XCTAssertEqual(viewModel.locatorForSave()?.progressInPage ?? -1, 0.12, accuracy: 0.001)
         XCTAssertEqual(published.last?.pageIndex, 4)
+
+        // 4. 垂直滚动预渲染场景：当前主可见页仍在索引 4，索引 2 先完成解码并触发 confirmDisplayedImage（返回 false 不抢占），
+        // 随后用户滑入索引 2（reportVisiblePosition）时必须立即放行并推进进度，不能卡死在索引 4。
+        XCTAssertFalse(viewModel.confirmDisplayedImage(chapterIndex: 0, pageIndex: 2))
+        XCTAssertEqual(viewModel.locatorForSave()?.pageIndex, 4, "非主可见页预解码不得提前抢占当前进度")
+        viewModel.reportVisiblePosition(chapterIndex: 0, pageIndex: 2, progressInPage: 0.4)
+        XCTAssertEqual(viewModel.locatorForSave()?.pageIndex, 2, "预解码页滑入主视口后必须立即推进已确认位置")
+        XCTAssertEqual(viewModel.locatorForSave()?.progressInPage ?? -1, 0.4, accuracy: 0.001)
+        XCTAssertEqual(published.last?.pageIndex, 2)
     }
 }
 
