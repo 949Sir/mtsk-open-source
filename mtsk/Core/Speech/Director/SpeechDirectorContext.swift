@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// Feature flags controlling PR 1/PR 2.2 (adaptive director context) and PR 2 (continuous synthesis).
-/// Continuous synthesis (PR 2) defaults to enabled for multi-role playback on capable providers;
+/// Continuous synthesis (PR 2) defaults to enabled for single-voice and multi-role playback on capable providers;
 /// adaptive director context and bracket sanitization default to disabled until opted in via Settings.
 enum SpeechDirectorFeatureFlag {
     static let defaultsKey = "com.mtsk.speech.director.context.enabled.v1"

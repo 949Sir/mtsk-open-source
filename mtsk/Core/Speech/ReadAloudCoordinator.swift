@@ -17,8 +17,128 @@ struct ReadAloudSynthesisPlan: Sendable, Equatable {
     let resolvedDirectorInstruction: SpeechResolvedDirectorInstruction?
 }
 
+/// 预取窗口决策快照（只含计数/耗时，便于诊断日志与测试观测，不含正文或缓存键）。
+struct PrefetchWindowDecision: Sendable, Equatable {
+    let segmentCount: Int
+    let sampleCount: Int
+    let medianLatency: TimeInterval?
+    let bufferDuration: TimeInterval
+}
+
+/// 预取窗口策略：按最近成功合成的耗时动态调整预取段数（慢引擎多攒、快引擎少浪费）。
+///
+/// - 冷启动（样本不足）：沿用原固定 6 段，保持既有启动行为，不改用未经验证的窗口。
+/// - 有样本后：以最近 6 次成功合成耗时的中位数估算单段合成延迟，目标音频缓冲
+///   `clamp(median * 3 + 4s, 8s, targetBufferDuration)`；再按即将播放各段的估算时长
+///   累计到该缓冲所需的段数作为窗口。
+/// - 下限 2 段：即使合并后单段很长，也保留当前段之后的下一段衔接，避免完全不留缓冲。
+/// - 上限 20 段：每次预取都是一次并发网络请求并占用磁盘/内存缓存；5–8 秒级慢引擎
+///   按公式只需约 19–28 秒目标音频缓冲，超过 20 段已远超该缓冲与数倍合成耗时，
+///   继续放大只会带来并发突发、BYOK 成本与服务端限流风险，因此硬封顶 20 段。
+///   实际窗口还会被 `targetBufferDuration` 的音频时长累计提前截断。
+struct PrefetchWindowPolicy: Sendable, Equatable {
+    let coldStartSegmentCount: Int
+    let minimumSegmentCount: Int
+    let maximumSegmentCount: Int
+    let sampleLimit: Int
+    let minimumSamplesForAdaptation: Int
+    let minimumBufferDuration: TimeInterval
+    let latencyMultiplier: Double
+    let safetyMargin: TimeInterval
+
+    init(
+        coldStartSegmentCount: Int = 6,
+        minimumSegmentCount: Int = 2,
+        maximumSegmentCount: Int = 20,
+        sampleLimit: Int = 6,
+        minimumSamplesForAdaptation: Int = 2,
+        minimumBufferDuration: TimeInterval = 8,
+        latencyMultiplier: Double = 3,
+        safetyMargin: TimeInterval = 4
+    ) {
+        self.coldStartSegmentCount = coldStartSegmentCount
+        self.minimumSegmentCount = minimumSegmentCount
+        self.maximumSegmentCount = maximumSegmentCount
+        self.sampleLimit = sampleLimit
+        self.minimumSamplesForAdaptation = minimumSamplesForAdaptation
+        self.minimumBufferDuration = minimumBufferDuration
+        self.latencyMultiplier = latencyMultiplier
+        self.safetyMargin = safetyMargin
+    }
+
+    func medianLatency(from recentLatencies: [TimeInterval]) -> TimeInterval? {
+        let usable = recentLatencies
+            .suffix(sampleLimit)
+            .filter { $0.isFinite && $0 >= 0 }
+        guard usable.count >= minimumSamplesForAdaptation else { return nil }
+        let sorted = usable.sorted()
+        let middle = sorted.count / 2
+        if sorted.count % 2 == 1 {
+            return sorted[middle]
+        }
+        return (sorted[middle - 1] + sorted[middle]) / 2
+    }
+
+    func effectiveBufferDuration(
+        recentLatencies: [TimeInterval],
+        targetBufferDuration: TimeInterval
+    ) -> TimeInterval {
+        guard let latency = medianLatency(from: recentLatencies) else {
+            return targetBufferDuration
+        }
+        let desired = latency * latencyMultiplier + safetyMargin
+        return min(targetBufferDuration, max(minimumBufferDuration, desired))
+    }
+
+    func recommendedSegmentCount(
+        recentLatencies: [TimeInterval],
+        segments: [SpeechSegment],
+        targetBufferDuration: TimeInterval
+    ) -> Int {
+        guard !segments.isEmpty else { return 0 }
+        let hardMaximum = min(segments.count, max(maximumSegmentCount, 1))
+        guard medianLatency(from: recentLatencies) != nil else {
+            return min(hardMaximum, max(coldStartSegmentCount, 1))
+        }
+        let buffer = effectiveBufferDuration(
+            recentLatencies: recentLatencies,
+            targetBufferDuration: targetBufferDuration
+        )
+        var accumulated: TimeInterval = 0
+        var count = 0
+        for segment in segments.prefix(hardMaximum) {
+            accumulated += max(segment.estimatedDuration, 0.1)
+            count += 1
+            if accumulated >= buffer { break }
+        }
+        return min(hardMaximum, max(minimumSegmentCount, count))
+    }
+
+    func decision(
+        recentLatencies: [TimeInterval],
+        segments: [SpeechSegment],
+        targetBufferDuration: TimeInterval
+    ) -> PrefetchWindowDecision {
+        let usable = recentLatencies.suffix(sampleLimit).filter { $0.isFinite && $0 >= 0 }
+        return PrefetchWindowDecision(
+            segmentCount: recommendedSegmentCount(
+                recentLatencies: recentLatencies,
+                segments: segments,
+                targetBufferDuration: targetBufferDuration
+            ),
+            sampleCount: usable.count,
+            medianLatency: medianLatency(from: recentLatencies),
+            bufferDuration: effectiveBufferDuration(
+                recentLatencies: recentLatencies,
+                targetBufferDuration: targetBufferDuration
+            )
+        )
+    }
+}
+
 actor ReadAloudCoordinator {
-    static let maximumPrefetchedSegments = 6
+    /// 自适应预取候选上限（供会话层截取候选段，实际窗口仍由 `PrefetchWindowPolicy` 决定）。
+    static let maximumAdaptivePrefetchedSegments = PrefetchWindowPolicy().maximumSegmentCount
     private let officialGateway: OfficialReaderSpeechGateway
     private let cache: TTSAudioCache
     /// 协调器诊断日志：只记录代际、计数与枚举，不记录正文、密钥或缓存键。
@@ -42,6 +162,11 @@ actor ReadAloudCoordinator {
     private var prefetchTasks: [String: PrefetchEntry] = [:]
     private let targetBufferDuration: TimeInterval
     private let durationInspector: @Sendable (TTSAudioArtifact) -> TimeInterval?
+    private let synthesisClock: @Sendable () -> TimeInterval
+    private let prefetchWindowPolicy: PrefetchWindowPolicy
+    /// 按 profile 隔离的最近成功合成耗时样本（仅保留最近 `sampleLimit` 条），
+    /// 避免切换语音/引擎后旧引擎耗时污染新引擎窗口。
+    private var synthesisLatenciesByProfile: [UUID: [TimeInterval]] = [:]
     private let providerFactory: @Sendable (TTSProviderProfile) -> any TTSProvider
     private let officialServiceConfiguredProvider: @Sendable () -> Bool
     private var rateTracker = SpeechRateBaselineTracker()
@@ -59,12 +184,18 @@ actor ReadAloudCoordinator {
             SpeechAudioAnomalyDetector.measureDuration(of: $0)
         },
         providerFactory: @escaping @Sendable (TTSProviderProfile) -> any TTSProvider,
-        officialServiceConfiguredProvider: (@Sendable () -> Bool)? = nil
+        officialServiceConfiguredProvider: (@Sendable () -> Bool)? = nil,
+        synthesisClock: @escaping @Sendable () -> TimeInterval = {
+            ProcessInfo.processInfo.systemUptime
+        },
+        prefetchWindowPolicy: PrefetchWindowPolicy = PrefetchWindowPolicy()
     ) {
         self.officialGateway = officialGateway
         self.cache = cache
         self.targetBufferDuration = targetBufferDuration
         self.durationInspector = durationInspector
+        self.synthesisClock = synthesisClock
+        self.prefetchWindowPolicy = prefetchWindowPolicy
         self.providerFactory = providerFactory
         self.officialServiceConfiguredProvider = officialServiceConfiguredProvider ?? {
             (officialGateway !== OfficialReaderSpeechGateway.shared) || OfficialReaderSpeechWebsite.isConfigured()
@@ -286,6 +417,8 @@ actor ReadAloudCoordinator {
         let inspector = self.durationInspector
         let taskLogger = self.logger
         let baselineRate = self.rateTracker.observedCharsPerSecond
+        let clock = self.synthesisClock
+        let latencyProfileID = profile.id
         let task = Task<TTSSynthesisOutput, Error> { [weak self] in
             defer {
                 Task { [weak self] in
@@ -293,7 +426,10 @@ actor ReadAloudCoordinator {
                 }
             }
 
+            let synthesisStartedAt = clock()
             let output = try await provider.synthesize(plan.request)
+            let synthesisElapsed = clock() - synthesisStartedAt
+            await self?.recordSynthesisLatency(synthesisElapsed, for: latencyProfileID)
             try Task.checkCancellation()
 
             var resolvedOutput = output
@@ -328,7 +464,10 @@ actor ReadAloudCoordinator {
                             profile: synthesisProfile,
                             provider: provider
                         )
+                        let fallbackStartedAt = clock()
                         let fallbackOutput = try await provider.synthesize(basicPlan.request)
+                        let fallbackElapsed = clock() - fallbackStartedAt
+                        await self?.recordSynthesisLatency(fallbackElapsed, for: latencyProfileID)
                         try Task.checkCancellation()
                         if case .audio(let fallbackArtifact) = fallbackOutput {
                             artifact = fallbackArtifact
@@ -358,6 +497,30 @@ actor ReadAloudCoordinator {
         inFlight[cacheKey] = InFlightEntry(id: entryID, sessionGeneration: sessionGeneration, task: task)
         logger.debug("inFlightStart gen=\(sessionGeneration, privacy: .public)")
         return try await task.value
+    }
+
+    /// 记录一次成功合成的墙钟耗时（按 profile 隔离）。失败/缓存命中不记录，避免污染窗口估计。
+    private func recordSynthesisLatency(_ duration: TimeInterval, for profileID: UUID) {
+        guard duration.isFinite, duration >= 0 else { return }
+        var samples = synthesisLatenciesByProfile[profileID] ?? []
+        samples.append(duration)
+        let limit = max(prefetchWindowPolicy.sampleLimit, 1)
+        if samples.count > limit {
+            samples.removeFirst(samples.count - limit)
+        }
+        synthesisLatenciesByProfile[profileID] = samples
+    }
+
+    /// 当前 profile 最近合成样本对应的预取窗口决策（供会话层按窗口钉键与诊断日志）。
+    func prefetchWindowDecision(
+        for segments: [SpeechSegment],
+        profile: TTSProviderProfile
+    ) -> PrefetchWindowDecision {
+        prefetchWindowPolicy.decision(
+            recentLatencies: synthesisLatenciesByProfile[profile.id] ?? [],
+            segments: segments,
+            targetBufferDuration: targetBufferDuration
+        )
     }
 
     func setPinnedKeys(_ keys: Set<String>) {
@@ -396,12 +559,21 @@ actor ReadAloudCoordinator {
         let startIndex = currentIndex + 1
         guard startIndex < segments.count else { return }
 
+        let candidateSegments = Array(segments[startIndex...])
+        let decision = prefetchWindowDecision(for: candidateSegments, profile: profile)
+        let window = decision.segmentCount
+        guard window > 0 else { return }
+        let effectiveBufferDuration = decision.bufferDuration
+        let medianMilliseconds = Int(((decision.medianLatency ?? -1) * 1000).rounded())
+        logger.debug("prefetchWindow gen=\(sessionGeneration, privacy: .public) window=\(window, privacy: .public) samples=\(decision.sampleCount, privacy: .public) medianMs=\(medianMilliseconds, privacy: .public) bufferMs=\(Int((effectiveBufferDuration * 1000).rounded()), privacy: .public)")
+
         var accumulatedDuration: TimeInterval = 0.0
 
         // A paragraph of short sentences must not start a burst of simultaneous model requests.
-        for idx in startIndex..<min(segments.count, startIndex + Self.maximumPrefetchedSegments) {
+        // Window size adapts to recent synthesis latency; accumulated audio still caps the burst.
+        for idx in startIndex..<min(segments.count, startIndex + window) {
             let seg = segments[idx]
-            if accumulatedDuration >= targetBufferDuration { break }
+            if accumulatedDuration >= effectiveBufferDuration { break }
             accumulatedDuration += seg.estimatedDuration
             // Every prefetched segment uses the same immutable role profile as playback.
             if let resolvedProfiles, resolvedProfiles[seg.id] == nil { continue }
@@ -424,7 +596,7 @@ actor ReadAloudCoordinator {
             } else {
                 if let existing = prefetchTasks[cacheKey] {
                     if existing.sessionGeneration >= sessionGeneration {
-                        if accumulatedDuration >= targetBufferDuration { break }
+                        if accumulatedDuration >= effectiveBufferDuration { break }
                         continue
                     }
                     existing.task.cancel()
@@ -460,7 +632,7 @@ actor ReadAloudCoordinator {
                 )
             }
 
-            if accumulatedDuration >= targetBufferDuration {
+            if accumulatedDuration >= effectiveBufferDuration {
                 break
             }
         }
@@ -539,6 +711,11 @@ actor ReadAloudCoordinator {
     /// 测试用：当前跟踪的预取任务数。
     func debugPrefetchCount() -> Int {
         prefetchTasks.count
+    }
+
+    /// 测试用：指定 profile 最近的合成耗时样本（只读快照）。
+    func debugSynthesisLatencySamples(for profileID: UUID) -> [TimeInterval] {
+        synthesisLatenciesByProfile[profileID] ?? []
     }
 
     /// 测试用：音频时长异常统计（可疑告警数、回退基础模式重试数）。

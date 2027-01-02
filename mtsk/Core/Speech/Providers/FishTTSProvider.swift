@@ -42,6 +42,7 @@ final class FishTTSProvider: TTSProvider, Sendable {
             supportsEmotion: false,
             supportsPitch: false,
             supportsTimestamps: false,
+            supportsContinuousSynthesis: true,
             maxInputLength: 1000
         )
     }

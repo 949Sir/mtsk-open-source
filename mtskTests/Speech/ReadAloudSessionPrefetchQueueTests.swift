@@ -394,4 +394,40 @@ struct ReadAloudSessionPrefetchQueueTests {
             provider.requests.filter { $0.text.contains(marker) }.count == 1
         })
     }
+
+    @MainActor
+    @Test func adaptiveWindowExpandsBeyondColdStartForShortSegments() async throws {
+        let previousPrefetch = TTSProfileStore.shared.enablePrefetch
+        TTSProfileStore.shared.enablePrefetch = true
+        defer { TTSProfileStore.shared.enablePrefetch = previousPrefetch }
+
+        // 单字句每段估算时长约 1s：冷启动固定 6 段；快引擎样本出现后
+        // 8s 最小缓冲应扩到 8 段，验证会话层确实把超过 6 段的候选交给协调器。
+        let chars = Array("天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏")
+        let sentences = chars.prefix(18).map { "\($0)。" }
+        let chapters = [
+            makeChapter(index: 0, sentences: Array(sentences)),
+            makeChapter(index: 1, sentences: ["第二章的短句。"])
+        ]
+        let provider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
+            PR20Audio.output(request.format)
+        })
+        let profile = makeAudioProfile()
+        let harness = try Harness(profile: profile, provider: provider, chapters: chapters)
+        defer { harness.cleanup() }
+
+        startSession(harness, voiceProfile: profile)
+        await waitUntil("第一章起播") { harness.session.phase == .playing }
+        let ids = harness.session.segments.map(\.id)
+        #expect(ids.count == 18)
+        await waitUntil("冷启动先按 6 段预取入队") {
+            self.lastQueuedSegmentIDs(harness.controller) == Array(ids[1...6])
+        }
+
+        harness.controller.emitQueuedAdvance(segmentID: ids[1], time: 0.2)
+        await waitUntil("自适应窗口按 8 段预取并入队") {
+            harness.session.currentSegmentIndex == 1
+                && self.lastQueuedSegmentIDs(harness.controller) == Array(ids[2...9])
+        }
+    }
 }

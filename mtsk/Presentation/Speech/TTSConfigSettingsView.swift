@@ -666,7 +666,7 @@ struct TTSConfigSettingsView: View {
             Toggle("段落无缝连续预取", isOn: $draftEnablePrefetch)
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("同角色连续自然合成", isOn: $draftEnableContinuousSynthesis)
-                Text("默认开启。多人听书时合并同角色相邻短句，减少句间停顿与云端请求。")
+                Text("默认开启。单人与多人听书都会合并同角色相邻短句（含官方云、MiMo 与语音包），减少句间停顿与云端请求。")
                     .appChromeFont(size: 12)
                     .foregroundStyle(.secondary)
             }

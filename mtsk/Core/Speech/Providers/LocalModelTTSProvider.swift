@@ -24,7 +24,8 @@ final class LocalModelTTSProvider: TTSProvider, @unchecked Sendable {
             supportsStreaming: false,
             supportsVoiceList: multiVoice,
             supportsEmotion: false,
-            supportsPitch: false
+            supportsPitch: false,
+            supportsContinuousSynthesis: true
         )
     }
 

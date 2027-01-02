@@ -5,6 +5,8 @@ import Foundation
 /// Adjacent sentences spoken by the same role and resolved to the same non-system provider profile
 /// are merged up to a conservative length and cue cap so TTS prosody stays natural without allowing
 /// weighted Cue-timing estimation to drift excessively on providers without word timestamps.
+/// Continuous synthesis applies to both single-voice and multi-role playback (controlled by the
+/// global continuous synthesis flag) and to every non-system provider that declares capability.
 ///
 /// Ironclad invariants for every planned segment:
 /// - `segment.text == (chapterText as NSString).substring(with: segment.sourceUTF16Range)`
@@ -28,14 +30,11 @@ enum SpeechSynthesisPlanner {
     private static let openingDialogueQuotes: Set<Character> = ["“", "「", "『", "\""]
     private static let closingDialogueQuotes: Set<Character> = ["”", "」", "』", "\""]
 
-    static func shouldMergeSegments(
-        roleConfiguration: SpeechRoleConfiguration,
-        allowsMultipleRoles: Bool,
-        featureFlag: SpeechDirectorFeatureFlag.Configuration
-    ) -> Bool {
-        guard featureFlag.enableContinuousSynthesis else { return false }
-        let isMultiRole = allowsMultipleRoles && roleConfiguration.listeningMode != .single
-        return isMultiRole || featureFlag.allowSingleVoice
+    static func shouldMergeSegments(featureFlag: SpeechDirectorFeatureFlag.Configuration) -> Bool {
+        // 连续合成的全局开关同时覆盖单人与多人听书：单人听书同样合并相邻短句，
+        // 使段长足以覆盖慢引擎单次合成耗时，减少句间停顿与请求数；
+        // 断句、长度、角色/音色与换行边界仍由 canMerge 统一约束。
+        featureFlag.enableContinuousSynthesis
     }
 
     static func planSegments(
@@ -44,17 +43,12 @@ enum SpeechSynthesisPlanner {
         roleConfiguration: SpeechRoleConfiguration,
         profiles: [TTSProviderProfile],
         fallback: TTSProviderProfile,
-        allowsMultipleRoles: Bool,
         featureFlag: SpeechDirectorFeatureFlag.Configuration,
         capabilityResolver: (TTSProviderProfile) -> TTSProviderCapabilities,
         policy: Policy = Policy()
     ) -> [SpeechSegment] {
         guard baseSegments.count > 1,
-              shouldMergeSegments(
-                  roleConfiguration: roleConfiguration,
-                  allowsMultipleRoles: allowsMultipleRoles,
-                  featureFlag: featureFlag
-              ) else {
+              shouldMergeSegments(featureFlag: featureFlag) else {
             return baseSegments
         }
 

@@ -1054,6 +1054,8 @@ final class ReadAloudSessionStore: ObservableObject {
         chapterTask: Task<ReadAloudChapter?, Never>,
         audioTask: Task<Void, Never>?
     )?
+    /// 上一次写进诊断日志的预取窗口（仅窗口变化时记录，避免每段刷屏）。
+    private var lastLoggedPrefetchWindow: (profileID: UUID, segmentCount: Int)?
     /// 暂停中切换音色后，旧音频已废弃，下次 resume 需重新合成而非恢复旧声音。
     private var needsResynthesisOnResume = false
 
@@ -1653,7 +1655,9 @@ final class ReadAloudSessionStore: ObservableObject {
                     return sameService ? provider.capabilities : providerFactory(segProfile).capabilities
                 }
             )
-            let upcomingHead = Array(upcoming.prefix(ReadAloudCoordinator.maximumPrefetchedSegments))
+            let candidateHead = Array(upcoming.prefix(ReadAloudCoordinator.maximumAdaptivePrefetchedSegments))
+            let prefetchDecision = await coordinator.prefetchWindowDecision(for: candidateHead, profile: profile)
+            let upcomingHead = Array(candidateHead.prefix(prefetchDecision.segmentCount))
             let resolvedProfiles = Dictionary(uniqueKeysWithValues: upcomingHead.compactMap { segment in
                 chapterConfig.profile(for: segment.roleID, profiles: availableProfiles, fallback: profile)
                     .map { (segment.id, $0) }
@@ -1688,6 +1692,14 @@ final class ReadAloudSessionStore: ObservableObject {
                 return (self.generation, resolvedProviders)
             }
             guard let prefetchContext, prefetchAudio, !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                self?.logPrefetchWindowIfNeeded(
+                    prefetchDecision,
+                    profile: profile,
+                    candidateCount: candidateHead.count,
+                    scope: "next"
+                )
+            }
             await coordinator.schedulePrefetch(
                 segments: upcomingHead,
                 from: -1,
@@ -1759,7 +1771,6 @@ final class ReadAloudSessionStore: ObservableObject {
             roleConfiguration: configuration,
             profiles: profiles,
             fallback: fallback,
-            allowsMultipleRoles: allowsMultipleRoles,
             featureFlag: directorFlag,
             capabilityResolver: capabilityResolver
         )
@@ -1888,6 +1899,7 @@ final class ReadAloudSessionStore: ObservableObject {
         invalidateInFlightWork()
         hasPendingTranscriptRoles = false
         readySegmentFiles.removeAll()
+        lastLoggedPrefetchWindow = nil
         discardNextChapterPrefetch()
         pauseAfterLoad = false
         deferredSystemSpeak = nil
@@ -2958,7 +2970,7 @@ final class ReadAloudSessionStore: ObservableObject {
         playbackController.resetPlayback()
         let preservedKeys: Set<String>
         if preserveUpcomingPrefetch {
-            let upper = min(segments.count, index + ReadAloudCoordinator.maximumPrefetchedSegments + 1)
+            let upper = min(segments.count, index + ReadAloudCoordinator.maximumAdaptivePrefetchedSegments + 1)
             preservedKeys = cacheKeys(for: index..<upper).union(nextChapterPinnedCacheKeys)
         } else {
             preservedKeys = []
@@ -3513,16 +3525,17 @@ final class ReadAloudSessionStore: ObservableObject {
         if activeProfile.isOfficial {
             maxSegments = quotaStore.recommendedPrefetchSegmentLimit(
                 unlimited: unlimitedOfficial,
-                defaultLimit: ReadAloudCoordinator.maximumPrefetchedSegments
+                defaultLimit: ReadAloudCoordinator.maximumAdaptivePrefetchedSegments
             )
         } else {
-            maxSegments = ReadAloudCoordinator.maximumPrefetchedSegments
+            maxSegments = ReadAloudCoordinator.maximumAdaptivePrefetchedSegments
         }
         guard maxSegments > 0 else { return }
         let expectedGeneration = generation
         let expectedProfileID = activeProfile.id
         let expectedVoice = activeProfile.voice
         let upcoming = Array(segments.dropFirst(index + 1).prefix(maxSegments))
+        guard !upcoming.isEmpty else { return }
         let profile = activeProfile
         let provider = providerFactory(profile)
         let profiles = prefetchProfiles(for: upcoming, configuration: roleConfiguration).filter { _, segProfile in
@@ -3534,6 +3547,16 @@ final class ReadAloudSessionStore: ObservableObject {
             return (segID, sameService ? provider : providerFactory(segProfile))
         })
         Task { [weak self, coordinator] in
+            let decision = await coordinator.prefetchWindowDecision(for: upcoming, profile: profile)
+            await MainActor.run { [weak self] in
+                guard let self, self.generation == expectedGeneration else { return }
+                self.logPrefetchWindowIfNeeded(
+                    decision,
+                    profile: profile,
+                    candidateCount: upcoming.count,
+                    scope: "current"
+                )
+            }
             await coordinator.schedulePrefetch(
                 segments: upcoming,
                 from: -1,
@@ -3556,6 +3579,26 @@ final class ReadAloudSessionStore: ObservableObject {
                 }
             )
         }
+    }
+
+    private func logPrefetchWindowIfNeeded(
+        _ decision: PrefetchWindowDecision,
+        profile: TTSProviderProfile,
+        candidateCount: Int,
+        scope: String
+    ) {
+        if let last = lastLoggedPrefetchWindow,
+           last.profileID == profile.id,
+           last.segmentCount == decision.segmentCount {
+            return
+        }
+        lastLoggedPrefetchWindow = (profile.id, decision.segmentCount)
+        let medianMilliseconds = decision.medianLatency.map { String(Int(($0 * 1000).rounded())) } ?? "none"
+        let bufferMilliseconds = Int((decision.bufferDuration * 1000).rounded())
+        logDiagnostic(
+            "prefetchWindow",
+            detail: "scope=\(scope) kind=\(profile.kind.rawValue) candidates=\(candidateCount) samples=\(decision.sampleCount) medianSynthMs=\(medianMilliseconds) bufferMs=\(bufferMilliseconds) window=\(decision.segmentCount)"
+        )
     }
 
     private func handlePrefetchedSegmentReady(

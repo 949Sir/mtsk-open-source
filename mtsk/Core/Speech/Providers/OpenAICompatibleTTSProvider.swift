@@ -71,6 +71,7 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
             supportsEmotion: false,
             supportsPitch: false,
             supportsTimestamps: false,
+            supportsContinuousSynthesis: true,
             maxInputLength: 4096
         )
     }

@@ -45,6 +45,7 @@ final class DoubaoTTSProvider: TTSProvider, Sendable {
             supportsEmotion: true,
             supportsPitch: true,
             supportsTimestamps: false,
+            supportsContinuousSynthesis: true,
             maxInputLength: 1024
         )
     }

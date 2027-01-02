@@ -62,6 +62,7 @@ final class XunfeiTTSProvider: TTSProvider, Sendable {
             supportsEmotion: engine == .superSmartTTS,
             supportsPitch: true,
             supportsTimestamps: false,
+            supportsContinuousSynthesis: true,
             maxInputLength: 1000
         )
     }
