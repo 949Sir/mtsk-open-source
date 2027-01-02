@@ -975,8 +975,8 @@ private extension SourceSwitchMinimalTests {
             completedSources: 4,
             failedSources: 1,
             unmatchedSources: [
-                UnmatchedSwitchSource(sourceID: "bad-1", sourceName: "坏源", failed: true),
-                UnmatchedSwitchSource(sourceID: "keep-1", sourceName: "留源", failed: false)
+                UnmatchedSwitchSource(sourceID: "bad-1", sourceName: "坏源", failed: true, message: "超时"),
+                UnmatchedSwitchSource(sourceID: "keep-1", sourceName: "留源", failed: false, message: nil)
             ],
             totalSources: 12
         )
@@ -1012,9 +1012,10 @@ private extension SourceSwitchMinimalTests {
         await gate.configure("slow-1", behavior: .gatedSuccess(title: "慢书", author: "作者"))
 
         let searchUseCase = SearchBooksUseCase(
-            environment: .default,
+            environment: .current,
             sourceRepository: repo,
             runner: MinimalRunner(gate: gate, stageStub: nil),
+            deduplicator: SearchResultDeduplicator(),
             userDefaults: defaults,
             healthStore: healthStore
         )

@@ -528,13 +528,15 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         XCTAssertTrue(customPromote.didPersist)
         XCTAssertEqual(didSaveCounter.value, 2)
 
-        let storedAfterCustom = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        let storedAfterCustomResult = try await progressRepo.fetch(bookID: bookID)
+        let storedAfterCustom = try XCTUnwrap(storedAfterCustomResult)
         XCTAssertTrue(storedAfterCustom.isInBookshelf)
         XCTAssertEqual(storedAfterCustom.updatedAt, t200)
         XCTAssertEqual(storedAfterCustom.chapterURL, trialLocator.chapterURL)
         XCTAssertEqual(storedAfterCustom.locator?.textOffset, 420)
         XCTAssertEqual(storedAfterCustom.coverLocalPath, "cached/trial-cover.jpg")
-        let extraAfterCustom = try XCTUnwrap(try await extraRepo.fetch(bookID: bookID))
+        let extraAfterCustomResult = try await extraRepo.fetch(bookID: bookID)
+        let extraAfterCustom = try XCTUnwrap(extraAfterCustomResult)
         XCTAssertEqual(extraAfterCustom.groupID, "group-scifi")
         XCTAssertEqual(extraAfterCustom.lastCheckTime, t100)
 
@@ -544,9 +546,11 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
             groupIntent: .primary,
             ensureBookExtra: false
         )
-        let extraAfterPrimary = try XCTUnwrap(try await extraRepo.fetch(bookID: bookID))
+        let extraAfterPrimaryResult = try await extraRepo.fetch(bookID: bookID)
+        let extraAfterPrimary = try XCTUnwrap(extraAfterPrimaryResult)
         XCTAssertNil(extraAfterPrimary.groupID, ".primary 必须清空自定义分组")
-        let storedAfterPrimary = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        let storedAfterPrimaryResult = try await progressRepo.fetch(bookID: bookID)
+        let storedAfterPrimary = try XCTUnwrap(storedAfterPrimaryResult)
         XCTAssertEqual(storedAfterPrimary.locator?.textOffset, 420)
 
         // 4. 旧接口 saveToBookshelf(staleEntryAt100, groupID: "group-history") 面对更新试读行时：
@@ -581,7 +585,8 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
             isInBookshelf: true
         ), groupID: "group-history")
 
-        let legacyStored = try XCTUnwrap(try await progressRepo.fetch(bookID: legacyBookID))
+        let legacyStoredResult = try await progressRepo.fetch(bookID: legacyBookID)
+        let legacyStored = try XCTUnwrap(legacyStoredResult)
         XCTAssertTrue(legacyStored.isInBookshelf, "saveToBookshelf 不得漏翻 in_bookshelf")
         XCTAssertEqual(legacyStored.chapterURL, "https://fixture.invalid/books/legacy-save-to-shelf/ch-6")
         XCTAssertEqual(legacyStored.offset, 128)
@@ -685,7 +690,8 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         let staleOutcome = try await progressRepo.saveReturningOutcome(staleShelfWrite)
         XCTAssertEqual(staleOutcome, .skippedStale(current: newerTrial))
         XCTAssertEqual(didSaveCounter.value, 1, "被条件写跳过的旧进度不得触发 didSave")
-        let storedAfterStale = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        let storedAfterStaleResult = try await progressRepo.fetch(bookID: bookID)
+        let storedAfterStale = try XCTUnwrap(storedAfterStaleResult)
         XCTAssertFalse(storedAfterStale.isInBookshelf)
         XCTAssertEqual(storedAfterStale.chapterURL, newerTrial.chapterURL)
         let ghostExtra = try await extraRepo.fetch(bookID: bookID)
@@ -762,7 +768,7 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
                     fontSize: 19,
                     lineHeight: 1.6,
                     screenSize: ReaderScreenSize(width: 390, height: 844),
-                    readingMode: .scroll,
+                    readingMode: .verticalScroll,
                     updatedAt: updatedAt
                 ),
                 isInBookshelf: true
@@ -792,12 +798,13 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         ))
         XCTAssertTrue(syncedNormal)
         XCTAssertEqual(didSaveCounter.value, 2)
-        let afterNormal = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        let afterNormalResult = try await progressRepo.fetch(bookID: bookID)
+        let afterNormal = try XCTUnwrap(afterNormalResult)
         XCTAssertEqual(afterNormal.chapterURL, "https://fixture.invalid/books/tts-race/ch-3")
         XCTAssertEqual(afterNormal.locator?.textOffset, 600)
         XCTAssertEqual(afterNormal.locator?.progressPercent ?? 0, 0.5, accuracy: 0.0001)
         XCTAssertEqual(afterNormal.locator?.fontSize, 19)
-        XCTAssertEqual(afterNormal.locator?.readingMode, .scroll)
+        XCTAssertEqual(afterNormal.locator?.readingMode, .verticalScroll)
 
         // 2. 同秒竞态（阅读器已在 t=200 翻到 ch-4 textOffset=50，旧听书快照同样携带 t=200 试图写回 ch-3）：
         //    过去 fetch+save(.local >=) 会误覆盖同秒阅读进度；单事务严格 > 校验必须拒绝覆盖。
@@ -823,7 +830,8 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         ))
         XCTAssertFalse(equalTimestampSynced, "同时间戳听书快照不得覆盖用户刚保存的阅读进度")
         XCTAssertEqual(didSaveCounter.value, savesAfterReaderAt200)
-        let preservedAt200 = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        let preservedAt200Result = try await progressRepo.fetch(bookID: bookID)
+        let preservedAt200 = try XCTUnwrap(preservedAt200Result)
         XCTAssertEqual(preservedAt200.chapterURL, "https://fixture.invalid/books/tts-race/ch-4")
         XCTAssertEqual(preservedAt200.locator?.textOffset, 50)
 
@@ -1190,6 +1198,36 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
     // MARK: - B09 (D02): 启动修复单事务归一化、目标冲突与并发更新守卫
 
     @MainActor
+    func testProgressRepairPreservesAmbiguousLegacyRows() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "ambiguous-progress")
+        defer { cleanup() }
+        let repo = SQLiteProgressRepository(database: database)
+        let oldID = "src::https://fixture.invalid/legacy\nextra"
+        let timestamp = Date(timeIntervalSince1970: 1_736_050_100)
+        let entry = ReadingProgressEntry(
+            bookID: oldID, bookTitle: "重复旧键", author: "", coverURL: "", coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/legacy/1", chapterTitle: "第一章", offset: 12,
+            createdAt: timestamp, updatedAt: timestamp, locator: nil, isInBookshelf: true
+        )
+        try await repo.save(entry)
+        let repaired = try XCTUnwrap(ReadingDataHealth.sanitizedProgressEntry(for: entry))
+        XCTAssertNotEqual(repaired.bookID, oldID)
+        for otherID in ["second", "third"] {
+            try await database.execute(
+                "INSERT INTO reading_progress (id, book_id, chapter_url, chapter_title, offset, created_at, updated_at) VALUES (?, ?, 'x', 'y', 0, ?, ?);",
+                bindings: [.text(otherID), .text(oldID), .double(timestamp.timeIntervalSince1970), .double(timestamp.timeIntervalSince1970)]
+            )
+        }
+        let result = try await repo.applyProgressRepair(
+            originalBookID: oldID, expectedOriginalUpdatedAt: timestamp, repaired: repaired
+        )
+        XCTAssertEqual(result, .skippedConcurrentUpdate)
+        let rows = try await database.query("SELECT id, book_id FROM reading_progress;")
+        XCTAssertEqual(Set(rows.map { $0.string("id") }), [oldID, "second", "third"])
+        XCTAssertTrue(rows.allSatisfy { $0.string("book_id") == oldID })
+    }
+
+    @MainActor
     func testB09ProgressRepairMigratesCleanLegacyIDAtomicallyAndGuardsConflictsAndConcurrentUpdates() async throws {
         let (database, cleanup) = try makeTempDatabase(prefix: "b09-repair")
         defer { cleanup() }
@@ -1394,7 +1432,8 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         )
         XCTAssertEqual(concurrentOutcome, .skippedConcurrentUpdate)
         XCTAssertEqual(didSaveCounter.value, savesBeforeConcurrent)
-        let preservedConcurrent = try XCTUnwrap(try await progressRepo.fetch(bookID: concurrentID))
+        let preservedConcurrentResult = try await progressRepo.fetch(bookID: concurrentID)
+        let preservedConcurrent = try XCTUnwrap(preservedConcurrentResult)
         XCTAssertEqual(preservedConcurrent.chapterTitle, "第五章")
         XCTAssertEqual(preservedConcurrent.updatedAt, t200)
 
@@ -1582,12 +1621,14 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         XCTAssertEqual(firstReport.writtenItemCount, 1)
         XCTAssertEqual(firstReport.skippedItemCount, 1)
 
-        let liveProgressBook = try XCTUnwrap(try await baseProgressRepo.fetch(bookID: bookProgressRaceID))
+        let liveProgressBookResult = try await baseProgressRepo.fetch(bookID: bookProgressRaceID)
+        let liveProgressBook = try XCTUnwrap(liveProgressBookResult)
         XCTAssertEqual(liveProgressBook.chapterTitle, "第五章")
         XCTAssertEqual(liveProgressBook.offset, 777)
         XCTAssertEqual(liveProgressBook.updatedAt, t300)
 
-        let liveShelfBook = try XCTUnwrap(try await baseProgressRepo.fetch(bookID: bookShelfRaceID))
+        let liveShelfBookResult = try await baseProgressRepo.fetch(bookID: bookShelfRaceID)
+        let liveShelfBook = try XCTUnwrap(liveShelfBookResult)
         XCTAssertTrue(liveShelfBook.isInBookshelf, "书架恢复应翻正 in_bookshelf")
         XCTAssertEqual(liveShelfBook.coverURL, "https://fixture.invalid/covers/shelf-race.jpg")
         XCTAssertEqual(liveShelfBook.chapterTitle, "第六章", "书架恢复不得用任务初旧快照覆盖期间新增的阅读章节")
@@ -1703,9 +1744,11 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         XCTAssertEqual(narrowAfterPass2, 1, "Pass 2 必须复用 Pass 1 候选 ID，禁止连续两次扫表")
         XCTAssertEqual(singleFetchAfterPass2, 3, "两阶段累计仅拉取 1 个身份候选 + 2 个结构候选，干净书 0 次完整解码")
 
-        let repairedBoth = try XCTUnwrap(try await baseProgressRepo.fetch(bookID: dirtyBothCleanID))
+        let repairedBothResult = try await baseProgressRepo.fetch(bookID: dirtyBothCleanID)
+        let repairedBoth = try XCTUnwrap(repairedBothResult)
         XCTAssertEqual(repairedBoth.chapterTitle, "双阶段修复书")
-        let repairedStructural = try XCTUnwrap(try await baseProgressRepo.fetch(bookID: structuralOnlyID))
+        let repairedStructuralResult = try await baseProgressRepo.fetch(bookID: structuralOnlyID)
+        let repairedStructural = try XCTUnwrap(repairedStructuralResult)
         XCTAssertEqual(repairedStructural.chapterTitle, "仅结构修复书")
         let markedClean = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
         XCTAssertTrue(markedClean)
@@ -1960,7 +2003,7 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
             progressRepository: spyHistoryRepo,
             sourceRepository: nil,
             localBookLibrary: localLibrary,
-            nowProvider: { t0.addingTimeInterval(5_000) }
+            nowProvider: { t0.addingTimeInterval(1_500) }
         )
 
         // 1. 首次全量加载
@@ -2026,6 +2069,8 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         XCTAssertEqual(vm.items.first { $0.onlineBookID == bookA }?.isInBookshelf, true)
 
         // 4. .bookRemoved 重查分流：仍存试读行则降级为未入架足迹；库内已无记录则移除。
+        // 常规保存使用 MAX(in_bookshelf)，不会把已入架的书降为试读。模拟移出书架后保留足迹。
+        try await baseProgressRepo.remove(bookID: bookDemoted)
         try await baseProgressRepo.saveReplacingNewer(ReadingProgressEntry(
             bookID: bookDemoted,
             bookTitle: "足迹书 4",
@@ -2555,7 +2600,8 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
             fetchChapterListUseCase: container.fetchChapterListUseCase,
             fetchChapterContentUseCase: container.fetchChapterContentUseCase,
             userDefaults: defaults,
-            bookDataStore: container.backupBookDataStore
+            bookDataStore: container.backupBookDataStore,
+            premiumGate: await makeUnlockedStoreKitTestGate(defaults: defaults)
         )
         await meVM.loadBookshelfExportItems()
         XCTAssertEqual(meVM.bookshelfExportItems.count, totalShelfBooks)
@@ -2827,7 +2873,7 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
             allIDs.append(entry.id)
         }
         // 制造确定的跨批同时间戳分布（每 5 条共享 last_access_at 与 fetched_at，按 id ASC 决胜）
-        try await database.withTransaction { db in
+        try await database.withTransaction { [allIDs] db in
             for (idx, id) in allIDs.enumerated() {
                 let ts = baseDate.timeIntervalSince1970 + Double(idx / 5)
                 try db.execute(

@@ -1145,7 +1145,7 @@ final class BookRankingEngineTests: XCTestCase {
 
         var profile = UserTasteProfile()
         profile.genreWeights = ["玄幻": .nan, "科幻": 8.0]
-        profile.standardGenreWeights = [StandardGenre.xianxia.rawValue: 9.0, StandardGenre.dushi.rawValue: .nan]
+        profile.standardGenreWeights = [StandardGenre.xianxia.rawValue: 9.0, StandardGenre.urban.rawValue: .nan]
         profile.authorWeights = ["测试作者": .nan, "正常作者": 5.0]
         profile.orientationWeights = ["纯爱": .nan]
 

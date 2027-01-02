@@ -181,7 +181,10 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
                    CASE
                        WHEN COALESCE(source_id, '') != ''
                             OR COALESCE(chapter_id, '') != ''
-                            OR text_offset IS NOT NULL
+                            OR text_offset != 0 OR chapter_index != 0 OR paragraph_index != 0
+                            OR scroll_offset != offset OR page_index != ROUND(offset)
+                            OR total_pages > 1 OR progress_percent != 0 OR reading_mode = 'verticalScroll'
+                            OR font_size != 0 OR line_height != 0 OR screen_width != 0 OR screen_height != 0
                        THEN 1 ELSE 0
                    END AS has_locator
             FROM reading_progress
@@ -700,16 +703,25 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         let expectedTimestamp = expectedOriginalUpdatedAt.timeIntervalSince1970
         let outcome = try await database.withTransaction { db -> ProgressRepairOutcome in
             let currentRows = try db.query(
-                "SELECT id, updated_at FROM reading_progress WHERE id = ? OR book_id = ? LIMIT 1;",
+                "SELECT id, book_id, updated_at FROM reading_progress WHERE id = ? OR book_id = ? LIMIT 2;",
                 bindings: [.text(originalBookID), .text(originalBookID)]
             )
-            guard let currentRow = currentRows.first,
+            // 旧库的 book_id 没有唯一约束。存在歧义时保留所有原行和关联数据。
+            guard currentRows.count == 1, let currentRow = currentRows.first,
+                  currentRow.string("book_id") == originalBookID,
                   abs(currentRow.double("updated_at") - expectedTimestamp) <= 1e-6 else {
                 return .skippedConcurrentUpdate
             }
             let actualRowID = currentRow.string("id")
 
             if repaired.bookID != originalBookID || repaired.bookID != actualRowID {
+                if actualRowID != originalBookID {
+                    let otherOwners = try db.query(
+                        "SELECT 1 AS hit FROM reading_progress WHERE book_id = ? AND id != ? LIMIT 1;",
+                        bindings: [.text(actualRowID), .text(actualRowID)]
+                    )
+                    guard otherOwners.isEmpty else { return .skippedConcurrentUpdate }
+                }
                 let targetProgress = try db.query(
                     "SELECT 1 AS hit FROM reading_progress WHERE (id = ? OR book_id = ?) AND id != ? LIMIT 1;",
                     bindings: [.text(repaired.bookID), .text(repaired.bookID), .text(actualRowID)]
@@ -734,7 +746,9 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
                 try db.execute("DELETE FROM bookshelf_catalog_summary WHERE book_id = ?;", bindings: [.text(repaired.bookID)])
                 try db.execute("DELETE FROM read_aloud_tombstones WHERE book_id = ?;", bindings: [.text(repaired.bookID)])
 
-                let insertStmt = makeProgressInsertStatement(from: repaired, policy: .insertOnly)
+                let insertStmt = makeProgressInsertStatement(
+                    from: repaired, policy: actualRowID == repaired.bookID ? .restore : .insertOnly
+                )
                 try db.execute(insertStmt.sql, bindings: insertStmt.bindings)
 
                 let sourceIDsToMigrate = Array(Set([originalBookID, actualRowID])).filter { $0 != repaired.bookID }
@@ -821,10 +835,11 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
                             )
                         }
                     }
-
+                }
+                if actualRowID != repaired.bookID {
                     try db.execute(
-                        "DELETE FROM reading_progress WHERE id = ? OR book_id = ?;",
-                        bindings: [.text(legacyID), .text(legacyID)]
+                        "DELETE FROM reading_progress WHERE id = ? AND book_id = ?;",
+                        bindings: [.text(actualRowID), .text(originalBookID)]
                     )
                 }
                 return .repaired(repaired)
@@ -1054,9 +1069,14 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         let pageIndex = Int(row.optionalInteger("page_index") ?? Int64(max(Int(offset.rounded()), 0)))
         let totalPages = max(Int(row.optionalInteger("total_pages") ?? 1), 1)
         let readingMode = ReaderReadingMode(rawValue: row.optionalString("reading_mode") ?? "") ?? .paged
-        guard !sourceID.isEmpty || !chapterID.isEmpty || row.optionalInteger("text_offset") != nil else {
-            return nil
-        }
+        // text_offset 在旧库也是 NOT NULL DEFAULT 0。仅有旧式 offset 的记录没有独立定位。
+        // 此处与 fetchProgressRepairScanRows 中 has_locator 使用同一组判据。
+        let hasPosition = chapterIndex != 0 || row.integer("paragraph_index") != 0 || row.integer("text_offset") != 0
+            || (row.optionalDouble("scroll_offset") ?? offset) != offset || Double(pageIndex) != offset.rounded()
+            || totalPages > 1 || row.double("progress_percent") != 0 || readingMode != .paged
+        let hasLayout = row.double("font_size") != 0 || row.double("line_height") != 0
+            || row.double("screen_width") != 0 || row.double("screen_height") != 0
+        guard !sourceID.isEmpty || !chapterID.isEmpty || hasPosition || hasLayout else { return nil }
         return ReaderLocator(
             bookID: bookID,
             sourceID: sourceID,

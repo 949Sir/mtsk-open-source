@@ -385,7 +385,7 @@ private func fallbackUnmatchedSwitchSources(
         .sorted { $0.sourceName.localizedStandardCompare($1.sourceName) == .orderedAscending }
 }
 
-private final class CandidateProgressObserver: SearchProgressObserver, @unchecked Sendable {
+private actor CandidateProgressObserver: SearchProgressObserver {
     private let title: String
     private let author: String?
     private let currentSourceID: String
@@ -393,7 +393,6 @@ private final class CandidateProgressObserver: SearchProgressObserver, @unchecke
     private let sourceURLByID: [String: String]
     private let customOrderByID: [String: Int]
     private let onProgress: @Sendable (CandidateSearchProgress) -> Void
-    private let lock = NSLock()
     private var targetSourceCount = 0
 
     init(
@@ -415,9 +414,7 @@ private final class CandidateProgressObserver: SearchProgressObserver, @unchecke
     }
 
     func searchStarted(targetSourceCount count: Int) async {
-        lock.lock()
         targetSourceCount = max(0, count)
-        lock.unlock()
         onProgress(CandidateSearchProgress(
             candidates: [],
             completedSources: 0,
@@ -429,9 +426,7 @@ private final class CandidateProgressObserver: SearchProgressObserver, @unchecke
     func searchProgressUpdated(_ items: [SearchBookItem], reports: [SourceRunReport]) async {}
 
     func searchProgressUpdated(_ items: [SearchBookItem], rawItems: [SearchBookItem], reports: [SourceRunReport]) async {
-        lock.lock()
         let total = targetSourceCount
-        lock.unlock()
         let candidates = makeAlternativeSources(
             from: rawItems,
             currentSourceID: currentSourceID,
@@ -1153,7 +1148,7 @@ struct SwitchBookSourceUseCase: SwitchBookSourceUseCaseProtocol {
                 let (content, contentReport) = try await withSwitchStageTimeout(
                     stage: "正文预检",
                     seconds: SourceSwitchStageTimeout.content
-                ) {
+                ) { [contentRequestContext] in
                     try await contentUseCase.execute(
                         sourceID: mappedChapter.sourceID,
                         chapterURL: mappedChapter.url,

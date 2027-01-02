@@ -419,9 +419,9 @@ final class LANOnlineReading {
 
     /// 仅使用手机已缓存的目录、正文与封面流式打包临时 EPUB；全程只读且绝不联网。
     func exportCachedEPUB(for summary: Summary) async throws -> ExportedEPUB {
-        guard let progressEntry = try await progress.fetch(bookID: summary.bookID) else {
-            throw LANReadingError.missing
-        }
+        guard let snapshot = try await progress.fetchBookshelfProgress(bookID: summary.bookID),
+              snapshot.groupID == summary.groupID else { throw LANReadingError.missing }
+        let progressEntry = snapshot.entry
         let catalog = try await cachedCatalog(for: summary)
         let visible = Self.visibleChapters(from: catalog.chapters)
         guard !visible.isEmpty else { throw LANReadingError.uncached }
@@ -516,6 +516,10 @@ final class LANOnlineReading {
                 }
                 return BookExportChapter(title: chapter.title, content: filtered)
             }
+            // 导出期间可能已移出书架或移至其他分组。历史记录不能作为下载许可。
+            try Task.checkCancellation()
+            guard let current = try await progress.fetchBookshelfProgress(bookID: summary.bookID),
+                  current.groupID == summary.groupID else { throw LANReadingError.missing }
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
             throw error

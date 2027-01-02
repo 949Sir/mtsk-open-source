@@ -556,6 +556,24 @@ final class LANReadingService: ObservableObject {
         return permit
     }
 
+    // 生成目录、读取封面及导出 EPUB 均可能跨越一次停止共享或书架变更。
+    func withSharedLibraryAccess(_ operation: () async -> LANHTTP.Response) async -> LANHTTP.Response {
+        guard let session = activePermit else { return .problem(503, "手机上已停止共享。") }
+        let shelves = selectedShelfIDs
+        let response = await operation()
+        guard !Task.isCancelled, activePermit === session, selectedShelfIDs == shelves, isEntitlementAllowed else {
+            if case .file(let url, _, true) = response.payload {
+                try? FileManager.default.removeItem(at: url)
+            }
+            if !isEntitlementAllowed {
+                stop()
+                return .problem(403, "局域网阅读需要 Pro 终身版。")
+            }
+            return .problem(503, "共享范围已变更，请刷新后重试。")
+        }
+        return response
+    }
+
     func respond(to request: LANHTTP.Request) async -> LANHTTP.Response {
         switch request.route {
         case "/": return LANWebPage.html()
@@ -578,12 +596,14 @@ final class LANReadingService: ObservableObject {
             )
         }
         if request.route == "/opds" || request.route.hasPrefix("/opds/") {
-            return await respondOPDS(to: request)
+            return await withSharedLibraryAccess { await respondOPDS(to: request) }
         }
         if request.route.hasPrefix("/api/v1/cover/") {
             let publicID = String(request.route.dropFirst("/api/v1/cover/".count))
-            if let image = await coverPayload(for: publicID) { return .init(image.0, mime: image.1) }
-            return .problem(404, "没有可用的封面。")
+            return await withSharedLibraryAccess {
+                if let image = await coverPayload(for: publicID) { return .init(image.0, mime: image.1) }
+                return .problem(404, "没有可用的封面。")
+            }
         }
         if request.route.hasPrefix("/api/v1/comic/page/") {
             let parts = String(request.route.dropFirst("/api/v1/comic/page/".count)).split(separator: "/")
@@ -979,8 +999,10 @@ final class LANReadingService: ObservableObject {
     }
 
     private func opdsEntries(shelfID: String? = nil, updatedAt: Date) async -> [LANOPDSCatalog.BookEntry] {
+        guard let session = activePermit else { return [] }
         let localSnapshot = (try? await library.currentSnapshot()) ?? []
         let freshOnline = await online?.summaries() ?? []
+        guard activePermit === session else { return [] }
         reconcileRegistrations(localBooks: localSnapshot, freshOnline: freshOnline)
         let localByID = Dictionary(uniqueKeysWithValues: localSnapshot.map { ($0.id, $0) })
         let libraryRoot = library.rootURL

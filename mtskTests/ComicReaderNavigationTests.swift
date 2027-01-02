@@ -592,7 +592,7 @@ final class ComicReaderNavigationTests: XCTestCase {
         let suiteName = "comic-scroll-confirm-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        let settings = ComicReaderSettings(userDefaults: defaults)
+        let settings = ComicReaderSettings(defaults: defaults)
         let cacheDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("comic-scroll-confirm-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)

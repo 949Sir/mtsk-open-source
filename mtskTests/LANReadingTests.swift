@@ -340,7 +340,7 @@ struct LANReadingTests {
         let gateSuite = "lan-opds-gate-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: gateSuite)!
         defer { defaults.removePersistentDomain(forName: gateSuite) }
-        let gate = await makeUnlockedLANTestGate(defaults: defaults)
+        let gate = await makeUnlockedStoreKitTestGate(defaults: defaults)
 
         let library = LocalBookLibrary(rootURL: root)
         let service = LANReadingService(library: library, makeOnlineReading: { nil }, premiumGate: gate, localOnly: true)
@@ -501,7 +501,7 @@ struct LANReadingTests {
         let gateSuite = "lan-opds-online-gate-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: gateSuite)!
         defer { defaults.removePersistentDomain(forName: gateSuite) }
-        let gate = await makeUnlockedLANTestGate(defaults: defaults)
+        let gate = await makeUnlockedStoreKitTestGate(defaults: defaults)
 
         let library = LocalBookLibrary(rootURL: libRoot)
         let service = LANReadingService(
@@ -559,6 +559,11 @@ struct LANReadingTests {
             #expect(downloadB.status == 409)
             let bodyB = String(decoding: downloadB.body, as: UTF8.self)
             #expect(bodyB.contains("离线缓存"))
+
+            // 从书架移除但保留足迹后，之前取得的下载链接也应失效。
+            try await database.execute("UPDATE reading_progress SET in_bookshelf = 0 WHERE id = ?;", bindings: [.text(bookAID)])
+            let removed = await service.respond(to: .init(method: "GET", route: "/opds/download/\(bookAPublicID).epub"))
+            #expect(removed.status == 404)
         } catch {
             service.stop()
             if let exportedTempFileURL { try? FileManager.default.removeItem(at: exportedTempFileURL) }
@@ -618,7 +623,23 @@ struct LANReadingTests {
         // 1. 停止状态下访问 /opds 返回 503。
         service.start()
         #expect(await waitUntilLANServiceRunning(service))
-        service.stop()
+        let temporaryEPUB = root.appendingPathComponent("pending.epub")
+        try Data([1]).write(to: temporaryEPUB)
+        let pendingDownload = await service.withSharedLibraryAccess {
+            service.stop()
+            return .init(fileURL: temporaryEPUB, byteCount: 1, mime: "application/epub+zip", deleteWhenDone: true)
+        }
+        #expect(pendingDownload.status == 503)
+        #expect(!FileManager.default.fileExists(atPath: temporaryEPUB.path))
+        let original = pdfDir.appendingPathComponent("original.pdf")
+        service.start()
+        #expect(await waitUntilLANServiceRunning(service))
+        let pendingOriginal = await service.withSharedLibraryAccess {
+            service.stop()
+            return .init(fileURL: original, byteCount: 1, mime: "application/pdf", deleteWhenDone: false)
+        }
+        #expect(pendingOriginal.status == 503)
+        #expect(FileManager.default.fileExists(atPath: original.path))
         let stoppedReply = await service.respond(to: .init(method: "GET", route: "/opds"))
         #expect(stoppedReply.status == 503)
 
@@ -703,7 +724,7 @@ struct LANReadingTests {
         let gateSuite = "lan-opds-detailurl-gate-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: gateSuite)!
         defer { defaults.removePersistentDomain(forName: gateSuite) }
-        let gate = await makeUnlockedLANTestGate(defaults: defaults)
+        let gate = await makeUnlockedStoreKitTestGate(defaults: defaults)
 
         let library = LocalBookLibrary(rootURL: libRoot)
         let service = LANReadingService(
@@ -803,6 +824,20 @@ struct LANReadingTests {
         }
     }
 
+    private func installTestTextBook(root: URL, id: String, text: String) throws {
+        let directory = root.appendingPathComponent(id, isDirectory: true)
+        let contents = directory.appendingPathComponent("contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        try Data(("第一章\n" + text).utf8).write(to: directory.appendingPathComponent("original.txt"))
+        try Data(text.utf8).write(to: contents.appendingPathComponent("ch1.txt"))
+        let book = LocalBook(
+            id: id, title: "本地样书", author: "作者甲", format: .txt,
+            chapters: [LocalBook.Chapter(path: "ch1.txt", title: "第一章")],
+            navigation: [], coverPath: nil, importedAt: Date(timeIntervalSince1970: 1_700_000_000), groupID: nil
+        )
+        try JSONEncoder().encode([book]).write(to: root.appendingPathComponent("library.json"))
+    }
+
     @MainActor
     @Test func koreaderPluginDownloadServesValidZipAndRespectsProGate() async throws {
         let root = FileManager.default.temporaryDirectory
@@ -812,19 +847,7 @@ struct LANReadingTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let txtID = String(repeating: "b", count: 64)
-        let txtDir = root.appendingPathComponent(txtID, isDirectory: true)
-        try FileManager.default.createDirectory(at: txtDir, withIntermediateDirectories: true)
-        try Data("第一章\n正文内容".utf8).write(to: txtDir.appendingPathComponent("book.txt"))
-        let txtBook = LocalBook(
-            id: txtID,
-            title: "本地样书",
-            author: "作者甲",
-            format: .txt,
-            fileSize: 20,
-            importedAt: Date(timeIntervalSince1970: 1_700_000_000),
-            chapters: [LocalBookChapter(id: "c0", title: "第一章", path: "0:20", index: 0)]
-        )
-        try JSONEncoder().encode([txtBook]).write(to: root.appendingPathComponent("library.json"))
+        try installTestTextBook(root: root, id: txtID, text: "正文内容")
 
         let client = LANEntitlementTestClient()
         await client.setSnapshots([.init(productID: PremiumProduct.proLifetime.rawValue)])
@@ -953,7 +976,7 @@ struct LANReadingTests {
         let gateSuite = "lan-koreader-sync-gate-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: gateSuite)!
         defer { defaults.removePersistentDomain(forName: gateSuite) }
-        let gate = await makeUnlockedLANTestGate(defaults: defaults)
+        let gate = await makeUnlockedStoreKitTestGate(defaults: defaults)
 
         let library = LocalBookLibrary(rootURL: libRoot)
         let service = LANReadingService(
@@ -1114,19 +1137,7 @@ struct LANReadingTests {
 
         // 同时放一本本地书，验证本地书调用换源接口必须返回 422 unsupported。
         let txtID = String(repeating: "c", count: 64)
-        let txtDir = libRoot.appendingPathComponent(txtID, isDirectory: true)
-        try FileManager.default.createDirectory(at: txtDir, withIntermediateDirectories: true)
-        try Data("第一章\n本地正文".utf8).write(to: txtDir.appendingPathComponent("book.txt"))
-        let txtBook = LocalBook(
-            id: txtID,
-            title: "本地样书",
-            author: "作者甲",
-            format: .txt,
-            fileSize: 20,
-            importedAt: Date(timeIntervalSince1970: 1_700_000_000),
-            chapters: [LocalBookChapter(id: "c0", title: "第一章", path: "0:20", index: 0)]
-        )
-        try JSONEncoder().encode([txtBook]).write(to: libRoot.appendingPathComponent("library.json"))
+        try installTestTextBook(root: libRoot, id: txtID, text: "本地正文")
 
         let dbName = "lan-koreader-switch-\(UUID().uuidString).sqlite"
         let database = Database(filename: dbName)
@@ -1240,7 +1251,7 @@ struct LANReadingTests {
         let gateSuite = "lan-koreader-switch-gate-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: gateSuite)!
         defer { defaults.removePersistentDomain(forName: gateSuite) }
-        let gate = await makeUnlockedLANTestGate(defaults: defaults)
+        let gate = await makeUnlockedStoreKitTestGate(defaults: defaults)
 
         let library = LocalBookLibrary(rootURL: libRoot)
         let service = LANReadingService(
@@ -1477,6 +1488,10 @@ private struct LANCommitSourceSwitchStub: CommitPreparedSourceSwitchUseCaseProto
             isInBookshelf: true
         )
         try await progressRepository.saveReplacingNewer(entry)
+        // 模拟正式换源事务对旧书的移除，避免书架更新通知重新注册旧书。
+        if request.mode == .replaceBookshelfEntry, request.previousBookID != entry.bookID {
+            try await progressRepository.remove(bookID: request.previousBookID)
+        }
         return SourceSwitchCommitResult(
             targetBookID: request.prepared.targetBookID,
             targetProgress: entry,
@@ -1487,7 +1502,7 @@ private struct LANCommitSourceSwitchStub: CommitPreparedSourceSwitchUseCaseProto
 }
 
 @MainActor
-private func makeUnlockedLANTestGate(defaults: UserDefaults) async -> PremiumGate {
+func makeUnlockedStoreKitTestGate(defaults: UserDefaults) async -> PremiumGate {
     let client = LANEntitlementTestClient()
     await client.setSnapshots([.init(productID: PremiumProduct.proLifetime.rawValue)])
     let store = EntitlementStore(client: client, buildPolicy: .storeKit)
