@@ -126,7 +126,9 @@ final class XBSParagraphReviewTests: XCTestCase {
     #if DEBUG
     func testParagraphPrefetchFixtureFailsOnceThenReturnsBothMarks() async throws {
         var config = fields
-        config["段评·计数请求"] = C15ReadingFlowFixture.retryingParagraphCountScript()
+        let script = C15ReadingFlowFixture.retryingParagraphCountScript()
+        XCTAssertNotEqual(script, C15ReadingFlowFixture.retryingParagraphCountScript())
+        config["段评·计数请求"] = script
         config["段评·计数解析"] = "$.indices"
         let (source, normalized) = try fixture(config)
         let next = XBSParagraphChapter(url: chapter.url, title: "二", index: 1, book: [:], variables: [:])

@@ -42,11 +42,11 @@ enum C15ReadingFlowFixture {
 
     /// 每次创建测试书源都分配新键，避免上次启动的计数缓存跳过首次失败。
     static func retryingParagraphCountScript() -> String {
-        let key = "uiTestFlakyParagraphCount-\\(UUID().uuidString)"
+        let key = "uiTestFlakyParagraphCount-\(UUID().uuidString)"
         return """
         @js:
-        if ('%@chapterIndex' === '1' && !params.nativeTool.getCache('\\(key)')) {
-            params.nativeTool.setCache('\\(key)', '1');
+        if ('%@chapterIndex' === '1' && !params.nativeTool.getCache('\(key)')) {
+            params.nativeTool.setCache('\(key)', '1');
             throw new Error('flaky paragraph count');
         }
         return {response:{indices:'0,2'}};

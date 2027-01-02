@@ -46,7 +46,7 @@ extension DependencyContainer {
                     fallbackBookURL: fallbackBookURL
                 )) ?? []
             },
-            changesPublisher: { sourceID in
+            changesPublisher: { [weak repository] sourceID in
                 NotificationCenter.default.publisher(for: SQLiteCacheRepository.chapterContentDidChange)
                     .filter { [weak repository] note in
                         guard let repository,
