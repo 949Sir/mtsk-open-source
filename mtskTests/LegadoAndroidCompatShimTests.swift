@@ -106,6 +106,22 @@ final class LegadoAndroidCompatShimTests: XCTestCase {
         assertJSError("Packages.java.util.concurrent.TimeUnit.SECONDS.convert(1, null)", contains: "NullPointerException")
     }
 
+    func testTimeUnitBigIntInputsStayExactUntilNumberReturnContract() throws {
+        let result = try js(#"""
+        var TU = Packages.java.util.concurrent.TimeUnit;
+        [
+          TU.NANOSECONDS.toMicros(9007199254741999n),
+          TU.NANOSECONDS.toMicros(-9007199254741999n),
+          TU.SECONDS.toNanos(9007199n),
+          typeof TU.DAYS.toMillis(1000000000000n),
+          TU.DAYS.toMillis(1000000000000n) === Number('9223372036854775807'),
+          TU.DAYS.toNanos(-1000000000n) === Number('-9223372036854775808'),
+          String(TU.NANOSECONDS.toNanos(9007199254740993n)) === String(Number(BigInt('9007199254740993')))
+        ].join('|')
+        """#)
+        XCTAssertEqual(result, "9007199254741|-9007199254741|9007199000000000|number|true|true|true")
+    }
+
     // MARK: - okio.ByteString
 
     func testByteStringEncodingBase64AndDescriptionMatchOkio() throws {

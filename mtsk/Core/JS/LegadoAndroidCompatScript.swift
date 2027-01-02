@@ -119,12 +119,20 @@ enum LegadoAndroidCompatScript {
         var bigMax = hasBigInt ? BigInt("9223372036854775807") : null;
         var bigMin = hasBigInt ? BigInt("-9223372036854775808") : null;
 
+        // Conversions accept ordinary JS Numbers (Rhino passes Java long values
+        // as doubles, so callers above 2^53 are already rounded by Number) and
+        // BigInt inputs (computed and saturated as exact signed 64-bit values).
+        // The return value stays a JS Number; results above 2^53 are rounded by
+        // Number, matching ordinary script values rather than a BigInt return.
         function toLongNumber(value) {
           var n = Number(value);
           if (isNaN(n)) return 0;
           if (n === Infinity) return longMax;
           if (n === -Infinity) return longMin;
-          return n < 0 ? Math.ceil(n) : Math.floor(n);
+          n = n < 0 ? Math.ceil(n) : Math.floor(n);
+          if (n > longMax) return longMax;
+          if (n < longMin) return longMin;
+          return n;
         }
 
         function clampBig(v) {
@@ -133,33 +141,43 @@ enum LegadoAndroidCompatScript {
           return v;
         }
 
-        function convert(duration, sourceIndex, targetIndex) {
-          var n = toLongNumber(duration);
-          if (sourceIndex === targetIndex) return n;
-          if (hasBigInt) {
-            var big = BigInt(n);
-            if (targetIndex < sourceIndex) {
-              // Coarser -> finer multiplies and saturates at Long.MIN/MAX.
-              big = clampBig(big * BigInt(scales[sourceIndex] / scales[targetIndex]));
-            } else {
-              // Finer -> coarser truncates toward zero.
-              big = big / BigInt(scales[targetIndex] / scales[sourceIndex]);
-            }
-            return Number(big);
+        function convertBig(big, sourceIndex, targetIndex) {
+          big = clampBig(big);
+          if (sourceIndex === targetIndex) return big;
+          if (targetIndex < sourceIndex) {
+            // Coarser -> finer multiplies and saturates at Long.MIN/MAX.
+            return clampBig(big * BigInt(scales[sourceIndex] / scales[targetIndex]));
           }
+          // Finer -> coarser truncates toward zero.
+          return big / BigInt(scales[targetIndex] / scales[sourceIndex]);
+        }
+
+        function convert(duration, sourceIndex, targetIndex) {
+          if (hasBigInt) {
+            if (typeof duration === "bigint") {
+              return Number(convertBig(duration, sourceIndex, targetIndex));
+            }
+            var n = toLongNumber(duration);
+            if (sourceIndex === targetIndex) return n;
+            return Number(convertBig(BigInt(n), sourceIndex, targetIndex));
+          }
+          var approx = toLongNumber(duration);
+          if (sourceIndex === targetIndex) return approx;
           if (targetIndex < sourceIndex) {
             var factor = scales[sourceIndex] / scales[targetIndex];
-            if (n > longMax / factor) return longMax;
-            if (n < longMin / factor) return longMin;
-            return n * factor;
+            if (approx > longMax / factor) return longMax;
+            if (approx < longMin / factor) return longMin;
+            return approx * factor;
           }
           var divisor = scales[targetIndex] / scales[sourceIndex];
-          return n < 0 ? -Math.floor(-n / divisor) : Math.floor(n / divisor);
+          return approx < 0 ? -Math.floor(-approx / divisor) : Math.floor(approx / divisor);
         }
 
         function durationMillis(duration, unitIndex) {
-          var n = toLongNumber(duration);
-          if (n <= 0) return 0;
+          var n = hasBigInt && typeof duration === "bigint"
+            ? Number(clampBig(duration))
+            : toLongNumber(duration);
+          if (!(n > 0)) return 0;
           if (unitIndex >= 2) return n * (scales[unitIndex] / scales[2]);
           return n / (scales[2] / scales[unitIndex]);
         }
