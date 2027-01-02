@@ -158,7 +158,7 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
     func fetchAll(limit: Int) async throws -> [ReadingProgressEntry] {
         let safeLimit = max(1, limit)
         let rows = try await database.query(
-            "SELECT * FROM reading_progress ORDER BY updated_at DESC LIMIT ?;",
+            "SELECT * FROM reading_progress ORDER BY updated_at DESC, id ASC LIMIT ?;",
             bindings: [.integer(Int64(safeLimit))]
         )
 
@@ -167,7 +167,7 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
 
     func fetchAllUnbounded() async throws -> [ReadingProgressEntry] {
         let rows = try await database.query(
-            "SELECT * FROM reading_progress ORDER BY updated_at DESC;"
+            "SELECT * FROM reading_progress ORDER BY updated_at DESC, id ASC;"
         )
         return rows.map(Self.makeProgressEntry(from:))
     }
@@ -238,11 +238,39 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] {
         let safeLimit = max(1, limit)
         let rows = try await database.query(
-            "SELECT * FROM reading_progress WHERE in_bookshelf != 0 ORDER BY updated_at DESC LIMIT ?;",
+            "SELECT * FROM reading_progress WHERE in_bookshelf != 0 ORDER BY updated_at DESC, id ASC LIMIT ?;",
             bindings: [.integer(Int64(safeLimit))]
         )
 
         return rows.map(Self.makeProgressEntry(from:))
+    }
+
+    func fetchAllBookshelf() async throws -> [ReadingProgressEntry] {
+        let rows = try await database.query(
+            "SELECT * FROM reading_progress WHERE in_bookshelf != 0 ORDER BY updated_at DESC, id ASC;"
+        )
+        return rows.map(Self.makeProgressEntry(from:))
+    }
+
+    func fetchBookshelf(bookIDs: [String]) async throws -> [ReadingProgressEntry] {
+        let uniqueIDs = Array(Set(bookIDs.filter { !$0.isEmpty }))
+        guard !uniqueIDs.isEmpty else { return [] }
+        var entries: [ReadingProgressEntry] = []
+        entries.reserveCapacity(uniqueIDs.count)
+        for start in stride(from: 0, to: uniqueIDs.count, by: 500) {
+            let slice = uniqueIDs[start..<min(start + 500, uniqueIDs.count)]
+            let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            let rows = try await database.query(
+                "SELECT * FROM reading_progress WHERE in_bookshelf != 0 AND id IN (\(placeholders));",
+                bindings: slice.map(SQLiteValue.text)
+            )
+            entries.append(contentsOf: rows.map(Self.makeProgressEntry(from:)))
+        }
+        entries.sort { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.bookID < rhs.bookID
+        }
+        return entries
     }
 
     func progressCounts() async throws -> (bookshelf: Int, history: Int) {
@@ -262,7 +290,7 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             guard let count = total.first?.integer("total"), count <= maximumCount else {
                 throw ReaderError.storageFailure(String(localized: "备份包含过多阅读记录（上限 \(maximumCount)）"))
             }
-            let rows = try db.query("SELECT * FROM reading_progress WHERE \(predicate) ORDER BY updated_at DESC;")
+            let rows = try db.query("SELECT * FROM reading_progress WHERE \(predicate) ORDER BY updated_at DESC, id ASC;")
             return rows.map(Self.makeProgressEntry(from:))
         }
     }
@@ -314,6 +342,57 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
 
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
         try await fetchProgressSnapshots(bookshelfOnly: true, limit: limit)
+    }
+
+    func fetchAllBookshelfProgress() async throws -> [BookshelfProgressSnapshot] {
+        try await fetchProgressSnapshots(bookshelfOnly: true, limit: nil)
+    }
+
+    func fetchBookshelfProgressPage(
+        after cursor: BookshelfPageCursor?,
+        limit: Int
+    ) async throws -> BookshelfProgressPage {
+        let safeLimit = max(1, limit)
+        let fetchCount = safeLimit < Int.max ? safeLimit + 1 : Int.max
+        let rows: [[String: SQLiteValue]]
+        if let cursor {
+            let ts = cursor.updatedAt.timeIntervalSince1970
+            rows = try await database.query(
+                """
+                SELECT \(Self.bookshelfProgressSnapshotColumns)
+                FROM reading_progress p
+                LEFT JOIN comic_reading_progress c ON c.book_id = p.book_id
+                LEFT JOIN book_extra e ON e.book_id = p.book_id
+                LEFT JOIN bookshelf_catalog_summary s ON s.book_id = p.book_id
+                WHERE p.in_bookshelf != 0
+                  AND (p.updated_at < ? OR (p.updated_at = ? AND p.id > ?))
+                ORDER BY p.updated_at DESC, p.id ASC
+                LIMIT ?;
+                """,
+                bindings: [.double(ts), .double(ts), .text(cursor.bookID), .integer(Int64(fetchCount))]
+            )
+        } else {
+            rows = try await database.query(
+                """
+                SELECT \(Self.bookshelfProgressSnapshotColumns)
+                FROM reading_progress p
+                LEFT JOIN comic_reading_progress c ON c.book_id = p.book_id
+                LEFT JOIN book_extra e ON e.book_id = p.book_id
+                LEFT JOIN bookshelf_catalog_summary s ON s.book_id = p.book_id
+                WHERE p.in_bookshelf != 0
+                ORDER BY p.updated_at DESC, p.id ASC
+                LIMIT ?;
+                """,
+                bindings: [.integer(Int64(fetchCount))]
+            )
+        }
+        let hasMore = rows.count > safeLimit
+        let slice = hasMore ? rows.prefix(safeLimit) : rows[...]
+        let snapshots = slice.map { Self.makeProgressSnapshot(from: $0, hasJoinedCatalogSummary: true) }
+        let nextCursor = hasMore ? snapshots.last.map {
+            BookshelfPageCursor(updatedAt: $0.entry.updatedAt, bookID: $0.entry.bookID)
+        } : nil
+        return BookshelfProgressPage(snapshots: snapshots, nextCursor: nextCursor)
     }
 
     func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot? {
@@ -371,21 +450,34 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         s.latest_chapter_title AS summary_latest_chapter_title, s.catalog_url AS summary_catalog_url
         """
 
-    private func fetchProgressSnapshots(bookshelfOnly: Bool, limit: Int) async throws -> [BookshelfProgressSnapshot] {
+    private func fetchProgressSnapshots(bookshelfOnly: Bool, limit: Int?) async throws -> [BookshelfProgressSnapshot] {
         // 仅书架视图需要目录摘要：足迹页走三表联查，避免无谓 JOIN bookshelf_catalog_summary。
         let columns = bookshelfOnly ? Self.bookshelfProgressSnapshotColumns : Self.baseProgressSnapshotColumns
         let summaryJoin = bookshelfOnly ? "LEFT JOIN bookshelf_catalog_summary s ON s.book_id = p.book_id\n            " : ""
         let whereClause = bookshelfOnly ? "WHERE p.in_bookshelf != 0 " : ""
-        let rows = try await database.query(
-            """
-            SELECT \(columns)
-            FROM reading_progress p
-            LEFT JOIN comic_reading_progress c ON c.book_id = p.book_id
-            LEFT JOIN book_extra e ON e.book_id = p.book_id
-            \(summaryJoin)\(whereClause)ORDER BY p.updated_at DESC LIMIT ?;
-            """,
-            bindings: [.integer(Int64(max(1, limit)))]
-        )
+        let rows: [[String: SQLiteValue]]
+        if let limit, limit < Int.max {
+            rows = try await database.query(
+                """
+                SELECT \(columns)
+                FROM reading_progress p
+                LEFT JOIN comic_reading_progress c ON c.book_id = p.book_id
+                LEFT JOIN book_extra e ON e.book_id = p.book_id
+                \(summaryJoin)\(whereClause)ORDER BY p.updated_at DESC, p.id ASC LIMIT ?;
+                """,
+                bindings: [.integer(Int64(max(1, limit)))]
+            )
+        } else {
+            rows = try await database.query(
+                """
+                SELECT \(columns)
+                FROM reading_progress p
+                LEFT JOIN comic_reading_progress c ON c.book_id = p.book_id
+                LEFT JOIN book_extra e ON e.book_id = p.book_id
+                \(summaryJoin)\(whereClause)ORDER BY p.updated_at DESC, p.id ASC;
+                """
+            )
+        }
         return rows.map { Self.makeProgressSnapshot(from: $0, hasJoinedCatalogSummary: bookshelfOnly) }
     }
 

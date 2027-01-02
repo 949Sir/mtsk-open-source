@@ -432,6 +432,22 @@ struct ChapterCacheMaintenanceBatch: Sendable {
     let reachedEnd: Bool
 }
 
+/// 书架稳定键游标（B16 / D03）：按 `(updated_at DESC, id ASC)` 双字段续页，避免同时间戳记录跳行或重复。
+struct BookshelfPageCursor: Equatable, Hashable, Sendable {
+    let updatedAt: Date
+    let bookID: String
+}
+
+/// 书架分段读取结果（B16 / D03）。
+struct BookshelfProgressPage: Sendable {
+    let snapshots: [BookshelfProgressSnapshot]
+    let nextCursor: BookshelfPageCursor?
+
+    var hasMore: Bool {
+        nextCursor != nil
+    }
+}
+
 protocol ProgressRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> ReadingProgressEntry?
     func fetchAll(limit: Int) async throws -> [ReadingProgressEntry]
@@ -440,7 +456,15 @@ protocol ProgressRepositoryProtocol: Sendable {
     /// 轻量投影扫描全部进度行的修复判定列（B16 / D04）。
     func fetchProgressRepairScanRows() async throws -> [ProgressRepairScanRow]
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry]
+    /// 无上限读取完整在架书籍（按 `updated_at DESC, id ASC` 确定次序，B16 / D03）。
+    func fetchAllBookshelf() async throws -> [ReadingProgressEntry]
+    /// 按选中书籍 ID 集合分批读取仍在架的书籍（按 `updated_at DESC, id ASC` 排序，B16 / D03）。
+    func fetchBookshelf(bookIDs: [String]) async throws -> [ReadingProgressEntry]
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot]
+    /// 无上限读取完整在架书籍四表快照（按 `updated_at DESC, id ASC` 确定次序，B16 / D03）。
+    func fetchAllBookshelfProgress() async throws -> [BookshelfProgressSnapshot]
+    /// 按 `(updated_at DESC, id ASC)` 稳定双字段游标分段读取在架书籍四表快照（B16 / D03）。
+    func fetchBookshelfProgressPage(after cursor: BookshelfPageCursor?, limit: Int) async throws -> BookshelfProgressPage
     /// 读取单本在架书籍的完整快照（供单书增量刷新使用）。
     func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot?
     /// 读取全部在架书籍的轻量身份投影（供搜索页「已在书架」标记使用）。
@@ -879,11 +903,72 @@ extension ProgressRepositoryProtocol {
     }
 
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] {
-        try await fetchAll(limit: limit).filter(\.isInBookshelf)
+        let safeLimit = max(1, limit)
+        let sorted = try await fetchAllUnbounded()
+            .filter(\.isInBookshelf)
+            .sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.bookID < rhs.bookID
+            }
+        return sorted.count <= safeLimit ? sorted : Array(sorted.prefix(safeLimit))
+    }
+
+    func fetchAllBookshelf() async throws -> [ReadingProgressEntry] {
+        let limit = max(try await count(), 1)
+        return try await fetchBookshelf(limit: limit)
+    }
+
+    func fetchBookshelf(bookIDs: [String]) async throws -> [ReadingProgressEntry] {
+        let uniqueIDs = Set(bookIDs.filter { !$0.isEmpty })
+        guard !uniqueIDs.isEmpty else { return [] }
+        var matched: [ReadingProgressEntry] = []
+        matched.reserveCapacity(uniqueIDs.count)
+        for bookID in uniqueIDs {
+            if let entry = try await fetch(bookID: bookID), entry.isInBookshelf {
+                matched.append(entry)
+            }
+        }
+        matched.sort { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.bookID < rhs.bookID
+        }
+        return matched
     }
 
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
         try await fetchBookshelf(limit: limit).map { BookshelfProgressSnapshot(entry: $0, comic: nil) }
+    }
+
+    func fetchAllBookshelfProgress() async throws -> [BookshelfProgressSnapshot] {
+        let limit = max(try await count(), 1)
+        return try await fetchBookshelfProgress(limit: limit)
+    }
+
+    func fetchBookshelfProgressPage(
+        after cursor: BookshelfPageCursor?,
+        limit: Int
+    ) async throws -> BookshelfProgressPage {
+        let safeLimit = max(1, limit)
+        let all = try await fetchAllBookshelfProgress().sorted { lhs, rhs in
+            if lhs.entry.updatedAt != rhs.entry.updatedAt { return lhs.entry.updatedAt > rhs.entry.updatedAt }
+            return lhs.entry.bookID < rhs.entry.bookID
+        }
+        let filtered: [BookshelfProgressSnapshot]
+        if let cursor {
+            filtered = all.filter { snapshot in
+                let date = snapshot.entry.updatedAt
+                if date != cursor.updatedAt { return date < cursor.updatedAt }
+                return snapshot.entry.bookID > cursor.bookID
+            }
+        } else {
+            filtered = all
+        }
+        let page = Array(filtered.prefix(safeLimit))
+        let hasMore = filtered.count > safeLimit
+        let nextCursor = hasMore ? page.last.map {
+            BookshelfPageCursor(updatedAt: $0.entry.updatedAt, bookID: $0.entry.bookID)
+        } : nil
+        return BookshelfProgressPage(snapshots: page, nextCursor: nextCursor)
     }
 
     func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot? {
@@ -892,7 +977,7 @@ extension ProgressRepositoryProtocol {
     }
 
     func fetchBookshelfIdentityRecords() async throws -> [BookshelfIdentityRecord] {
-        try await fetchBookshelfProgress(limit: 10_000).map { snapshot in
+        try await fetchAllBookshelfProgress().map { snapshot in
             let fallbackTitle = snapshot.entry.bookTitle.isEmpty ? "未命名书籍" : snapshot.entry.bookTitle
             return BookshelfIdentityRecord(
                 bookID: snapshot.entry.bookID,
@@ -904,7 +989,7 @@ extension ProgressRepositoryProtocol {
     }
 
     func countBookshelf() async throws -> Int {
-        try await fetchBookshelf(limit: 10_000).count
+        try await fetchAllBookshelf().count
     }
 }
 

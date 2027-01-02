@@ -2376,6 +2376,221 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         await containerB.database.closeForAppReset()
     }
 
+    // MARK: - B16 (D03): 10,001 本大书架完整可见性、稳定键分段读取、选中 ID 导出与缺失回报
+
+    @MainActor
+    func testB16D03LargeBookshelfOver10000CompletenessKeysetPaginationExportAndLANParity() async throws {
+        let token = UUID().uuidString
+        let dbFilename = "b16-d03-10001-\(token).sqlite"
+        let suiteName = "B16D03.\(token)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let appSupportDir = try XCTUnwrap(
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ).appendingPathComponent("mtsk", isDirectory: true)
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(at: appSupportDir.appendingPathComponent(dbFilename + suffix))
+            }
+        }
+
+        let container = DependencyContainer(databaseFilename: dbFilename)
+        let database = container.database
+        let progressRepo = container.progressRepository
+        let extraRepo = container.bookExtraRepository
+
+        // 单事务快速插入 10,001 本在架书 + 3 条试读记录：
+        // - 最旧 1 本为 oldestBookID（时间戳最小，原 limit: 10_000 下会被静默截断）；
+        // - 中间刻意包含 12 本完全相同时间戳，用于检验 (updated_at DESC, id ASC) 确定次序。
+        let baseTS: Double = 1_736_200_000
+        let totalShelfBooks = 10_001
+        let oldestBookID = "src::https://fixture.invalid/shelf/book-oldest-10001"
+        let sameTimeBase = baseTS + 50_000
+
+        try await database.withTransaction { db in
+            // 1. 最旧的第 10,001 本书
+            try db.execute(
+                """
+                INSERT INTO reading_progress (
+                    id, book_id, book_title, author, cover_url, cover_local_path,
+                    chapter_url, chapter_title, offset, in_bookshelf, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, '', '', ?, ?, 0, 1, ?, ?);
+                """,
+                bindings: [
+                    .text(oldestBookID),
+                    .text(oldestBookID),
+                    .text("最旧第一万零一本"),
+                    .text("作者甲"),
+                    .text("https://fixture.invalid/shelf/oldest/ch-1"),
+                    .text("第一章 起点"),
+                    .double(baseTS - 100),
+                    .double(baseTS - 100)
+                ]
+            )
+            try db.execute(
+                "INSERT INTO book_extra (book_id, group_id) VALUES (?, ?);",
+                bindings: [.text(oldestBookID), .text("group-oldest")]
+            )
+
+            // 2. 其余 10,000 本在架书（其中 idx 0..<12 共用同一时间戳 sameTimeBase）
+            for idx in 0..<(totalShelfBooks - 1) {
+                let padded = String(format: "%05d", idx)
+                let id = "src::https://fixture.invalid/shelf/book-\(padded)"
+                let ts = idx < 12 ? sameTimeBase : baseTS + Double(idx)
+                try db.execute(
+                    """
+                    INSERT INTO reading_progress (
+                        id, book_id, book_title, author, cover_url, cover_local_path,
+                        chapter_url, chapter_title, offset, in_bookshelf, created_at, updated_at
+                    ) VALUES (?, ?, ?, '作者', '', '', ?, '第一章', 0, 1, ?, ?);
+                    """,
+                    bindings: [
+                        .text(id),
+                        .text(id),
+                        .text("书架书 \(padded)"),
+                        .text("https://fixture.invalid/shelf/book-\(padded)/ch-1"),
+                        .double(ts),
+                        .double(ts)
+                    ]
+                )
+            }
+
+            // 3. 3 条未入架试读记录（时间戳更新，绝不能混入书架统计或导出）
+            for idx in 0..<3 {
+                let id = "src::https://fixture.invalid/trial/book-\(idx)"
+                let ts = baseTS + 99_000 + Double(idx)
+                try db.execute(
+                    """
+                    INSERT INTO reading_progress (
+                        id, book_id, book_title, author, cover_url, cover_local_path,
+                        chapter_url, chapter_title, offset, in_bookshelf, created_at, updated_at
+                    ) VALUES (?, ?, ?, '试读作者', '', '', ?, '第一章', 0, 0, ?, ?);
+                    """,
+                    bindings: [
+                        .text(id),
+                        .text(id),
+                        .text("试读书 \(idx)"),
+                        .text("https://fixture.invalid/trial/book-\(idx)/ch-1"),
+                        .double(ts),
+                        .double(ts)
+                    ]
+                )
+            }
+        }
+
+        // 1. 完整书架计数、全量列表、四表快照、身份投影均覆盖全部 10,001 本且包含最旧一本。
+        let shelfCount = try await progressRepo.countBookshelf()
+        XCTAssertEqual(shelfCount, totalShelfBooks)
+
+        let allShelfEntries = try await progressRepo.fetchAllBookshelf()
+        XCTAssertEqual(allShelfEntries.count, totalShelfBooks)
+        XCTAssertEqual(allShelfEntries.last?.bookID, oldestBookID, "最旧第 10,001 本书不得被静默截断")
+
+        let allSnapshots = try await progressRepo.fetchAllBookshelfProgress()
+        XCTAssertEqual(allSnapshots.count, totalShelfBooks)
+        XCTAssertEqual(allSnapshots.last?.entry.bookID, oldestBookID)
+        XCTAssertEqual(allSnapshots.last?.groupID, "group-oldest")
+
+        let identities = try await progressRepo.fetchBookshelfIdentityRecords()
+        XCTAssertEqual(identities.count, totalShelfBooks)
+        XCTAssertTrue(identities.contains { $0.bookID == oldestBookID })
+
+        // 2. 协议默认实现与生产 SQLite 一致（不设 10,000 截断，且同时间按 bookID ASC 稳定排序）。
+        let protocolDefaultRepo = DefaultSemanticsProgressRepo(entries: allShelfEntries)
+        let defaultCount = try await protocolDefaultRepo.countBookshelf()
+        let defaultIdentities = try await protocolDefaultRepo.fetchBookshelfIdentityRecords()
+        XCTAssertEqual(defaultCount, totalShelfBooks, "协议默认 countBookshelf() 不得停留在 10,000 上限")
+        XCTAssertEqual(defaultIdentities.count, totalShelfBooks, "协议默认 fetchBookshelfIdentityRecords() 不得停留在 10,000 上限")
+
+        // 3. 稳定双键游标分段读取（同时间戳 12 本跨页不重不漏，与完整列表逐下标一致）。
+        var pagedIDs: [String] = []
+        var cursor: BookshelfPageCursor? = nil
+        var pageCount = 0
+        repeat {
+            let page = try await progressRepo.fetchBookshelfProgressPage(after: cursor, limit: 2_500)
+            pagedIDs.append(contentsOf: page.snapshots.map(\.entry.bookID))
+            cursor = page.nextCursor
+            pageCount += 1
+        } while cursor != nil
+        XCTAssertEqual(pageCount, 5)
+        XCTAssertEqual(pagedIDs.count, totalShelfBooks)
+        XCTAssertEqual(pagedIDs, allSnapshots.map(\.entry.bookID), "稳定双键游标分页必须与完整列表逐项等序且零重复零遗漏")
+
+        // 验证同时间戳 12 本书精确按 id ASC 排列
+        let sameTimeIDs = allSnapshots.prefix(12).map(\.entry.bookID)
+        XCTAssertEqual(sameTimeIDs, sameTimeIDs.sorted())
+
+        // 4. FetchBookshelfUseCase 完整加载与单书 Spotlight 回查命中第 10,001 本。
+        let shelfItems = try await container.fetchBookshelfUseCase.execute()
+        XCTAssertEqual(shelfItems.count, totalShelfBooks)
+        XCTAssertEqual(shelfItems.last?.bookID, oldestBookID)
+        let spotlightItem = try await container.fetchBookshelfUseCase.item(forBookID: oldestBookID)
+        XCTAssertEqual(spotlightItem?.title, "最旧第一万零一本")
+        let trialSpotlight = try await container.fetchBookshelfUseCase.item(forBookID: "src::https://fixture.invalid/trial/book-0")
+        XCTAssertNil(trialSpotlight, "未入架试读记录不应作为在架书被 Spotlight 回查命中")
+
+        // 5. LANOnlineReading 完整书架可见范围包含第 10,001 本及原分组。
+        let lanOnline = LANOnlineReading(
+            cache: container.cacheRepository,
+            progress: progressRepo,
+            sourceRepository: container.sourceRepository,
+            coverStore: container.coverStore
+        )
+        let lanSummaries = await lanOnline.summaries()
+        XCTAssertEqual(lanSummaries.count, totalShelfBooks)
+        let oldestLAN = try XCTUnwrap(lanSummaries.last)
+        XCTAssertEqual(oldestLAN.bookID, oldestBookID)
+        XCTAssertEqual(oldestLAN.groupID, "group-oldest")
+
+        // 6. MeViewModel 书架选择页、书架清单 TXT 与按选中 ID 分批查（含跨 500 块与已移出书架缺失报错）。
+        let meVM = MeViewModel(
+            sourceRepository: container.sourceRepository,
+            cacheRepository: container.cacheRepository,
+            progressRepository: progressRepo,
+            coverStore: container.coverStore,
+            fetchSearchHistoryUseCase: FetchSearchHistoryUseCase(defaults: defaults),
+            saveSearchHistoryUseCase: SaveSearchHistoryUseCase(defaults: defaults),
+            fetchBookDetailUseCase: container.fetchBookDetailUseCase,
+            fetchChapterListUseCase: container.fetchChapterListUseCase,
+            fetchChapterContentUseCase: container.fetchChapterContentUseCase,
+            userDefaults: defaults,
+            bookDataStore: container.backupBookDataStore
+        )
+        await meVM.loadBookshelfExportItems()
+        XCTAssertEqual(meVM.bookshelfExportItems.count, totalShelfBooks)
+        XCTAssertEqual(meVM.selectedBookshelfExportIDs.count, totalShelfBooks)
+        XCTAssertTrue(meVM.selectedBookshelfExportIDs.contains(oldestBookID))
+
+        let txtArtifact = try await meVM.exportBookshelfIndexData()
+        let txtContent = try XCTUnwrap(String(data: txtArtifact.data, encoding: .utf8))
+        XCTAssertTrue(txtContent.contains(oldestBookID), "书架清单 TXT 导出必须包含第 10,001 本书，不得静默截断")
+        XCTAssertTrue(txtContent.contains("10001. 最旧第一万零一本"))
+
+        // 按选中 ID 分批查（>500 跨分块 + 混入试读书与已删书）
+        let selected600 = Array(allShelfEntries.prefix(599).map(\.bookID)) + [oldestBookID]
+        let fetchedSelected = try await progressRepo.fetchBookshelf(
+            bookIDs: selected600 + ["src::https://fixture.invalid/trial/book-0", "src::deleted-book"]
+        )
+        XCTAssertEqual(fetchedSelected.count, 600)
+        XCTAssertEqual(fetchedSelected.last?.bookID, oldestBookID)
+
+        // 全部选中项已被移出书架时，批量导出应明确报告缺失数量而非静默吞错
+        meVM.clearBookshelfExportSelection()
+        meVM.setBookshelfExportSelection(bookID: "src::already-removed-book", selected: true)
+        do {
+            _ = try await meVM.exportBookshelfArchiveData(format: .txt)
+            XCTFail("所选书籍全部已移出书架时应抛出明确缺失提示")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("已不在书架中"))
+        }
+
+        // 清理 extraRepo 仅做编译使用检查，随后关闭数据库
+        let oldestExtra = try await extraRepo.fetch(bookID: oldestBookID)
+        XCTAssertEqual(oldestExtra?.groupID, "group-oldest")
+        await database.closeForAppReset()
+    }
+
     // MARK: - Helpers
 
     private func makeTempDatabase(prefix: String) throws -> (Database, () -> Void) {
@@ -2565,8 +2780,27 @@ private actor HookedSelectiveBackupProgressRepo: ProgressRepositoryProtocol {
         try await base.fetchBookshelf(limit: limit)
     }
 
+    func fetchAllBookshelf() async throws -> [ReadingProgressEntry] {
+        try await base.fetchAllBookshelf()
+    }
+
+    func fetchBookshelf(bookIDs: [String]) async throws -> [ReadingProgressEntry] {
+        try await base.fetchBookshelf(bookIDs: bookIDs)
+    }
+
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
         try await base.fetchBookshelfProgress(limit: limit)
+    }
+
+    func fetchAllBookshelfProgress() async throws -> [BookshelfProgressSnapshot] {
+        try await base.fetchAllBookshelfProgress()
+    }
+
+    func fetchBookshelfProgressPage(
+        after cursor: BookshelfPageCursor?,
+        limit: Int
+    ) async throws -> BookshelfProgressPage {
+        try await base.fetchBookshelfProgressPage(after: cursor, limit: limit)
     }
 
     func save(_ entry: ReadingProgressEntry) async throws {
@@ -2676,8 +2910,27 @@ private actor CountingSanitizeProgressRepo: ProgressRepositoryProtocol {
         try await base.fetchBookshelf(limit: limit)
     }
 
+    func fetchAllBookshelf() async throws -> [ReadingProgressEntry] {
+        try await base.fetchAllBookshelf()
+    }
+
+    func fetchBookshelf(bookIDs: [String]) async throws -> [ReadingProgressEntry] {
+        try await base.fetchBookshelf(bookIDs: bookIDs)
+    }
+
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
         try await base.fetchBookshelfProgress(limit: limit)
+    }
+
+    func fetchAllBookshelfProgress() async throws -> [BookshelfProgressSnapshot] {
+        try await base.fetchAllBookshelfProgress()
+    }
+
+    func fetchBookshelfProgressPage(
+        after cursor: BookshelfPageCursor?,
+        limit: Int
+    ) async throws -> BookshelfProgressPage {
+        try await base.fetchBookshelfProgressPage(after: cursor, limit: limit)
     }
 
     func save(_ entry: ReadingProgressEntry) async throws {
@@ -2900,8 +3153,27 @@ private actor CountingReadingHistoryRepo: ReadingHistoryRepositoryProtocol {
         try await base.fetchBookshelf(limit: limit)
     }
 
+    func fetchAllBookshelf() async throws -> [ReadingProgressEntry] {
+        try await base.fetchAllBookshelf()
+    }
+
+    func fetchBookshelf(bookIDs: [String]) async throws -> [ReadingProgressEntry] {
+        try await base.fetchBookshelf(bookIDs: bookIDs)
+    }
+
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
         try await base.fetchBookshelfProgress(limit: limit)
+    }
+
+    func fetchAllBookshelfProgress() async throws -> [BookshelfProgressSnapshot] {
+        try await base.fetchAllBookshelfProgress()
+    }
+
+    func fetchBookshelfProgressPage(
+        after cursor: BookshelfPageCursor?,
+        limit: Int
+    ) async throws -> BookshelfProgressPage {
+        try await base.fetchBookshelfProgressPage(after: cursor, limit: limit)
     }
 
     func save(_ entry: ReadingProgressEntry) async throws {
@@ -2989,5 +3261,38 @@ private actor AsyncGate {
         for waiter in pending {
             waiter.resume()
         }
+    }
+}
+
+/// 仅实现 `ProgressRepositoryProtocol` 最小必选集合，用于校验协议默认实现与生产 SQLite 在 >10,000 本书下无上限分歧（B16 / D03）。
+private actor DefaultSemanticsProgressRepo: ProgressRepositoryProtocol {
+    private var entries: [String: ReadingProgressEntry]
+
+    init(entries: [ReadingProgressEntry]) {
+        self.entries = Dictionary(uniqueKeysWithValues: entries.map { ($0.bookID, $0) })
+    }
+
+    func fetch(bookID: String) async throws -> ReadingProgressEntry? {
+        entries[bookID]
+    }
+
+    func fetchAll(limit: Int) async throws -> [ReadingProgressEntry] {
+        let sorted = entries.values.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.bookID < rhs.bookID
+        }
+        return sorted.count <= limit ? sorted : Array(sorted.prefix(max(0, limit)))
+    }
+
+    func save(_ entry: ReadingProgressEntry) async throws {
+        entries[entry.bookID] = entry
+    }
+
+    func remove(bookID: String) async throws {
+        entries.removeValue(forKey: bookID)
+    }
+
+    func count() async throws -> Int {
+        entries.count
     }
 }
