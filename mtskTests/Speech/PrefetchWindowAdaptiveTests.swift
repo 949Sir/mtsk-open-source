@@ -518,4 +518,78 @@ struct PrefetchWindowAdaptiveTests {
             await handle.waitForCompletion()
         }
     }
+
+    @Test func mixedKnownFastAndUnknownProfilePlanKeepsColdStartCoverage() async throws {
+        let temporaryCache = TTSRefactorFixtures.makeTemporaryAudioCache()
+        defer { temporaryCache.cleanup() }
+        let clock = ManualClock()
+        let coordinator = makeCoordinator(cache: temporaryCache.cache, clock: clock)
+        var profileFast = makeProfile(voice: "voice-fast")
+        profileFast.id = UUID()
+        var profileUnknown = makeProfile(voice: "voice-unknown")
+        profileUnknown.id = UUID()
+
+        let fastProvider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
+            clock.advance(0.2)
+            return .audio(TTSAudioArtifact(audioData: Self.opaqueAudioBytes, format: request.format))
+        })
+        for suffix in ["一", "二"] {
+            let segment = SpeechSegment(
+                id: "known-\(suffix)", chapterID: "ch", sourceParagraphIndex: 0,
+                sourceUTF16Range: NSRange(location: 0, length: 2), text: "快\(suffix)。"
+            )
+            _ = try await coordinator.loadPlayableAudio(
+                for: segment, profile: profileFast, provider: fastProvider, sessionGeneration: 1
+            )
+        }
+
+        // A 快引擎已有 0.2s 样本，B 无样本且交替出现；冷启动覆盖 6 段（2.5s×6=15s），
+        // decision 与真实 makePrefetchPlan/schedule 都必须保留 6 段，不能被 8s 快缓冲截成 4 段。
+        let segments = (0..<12).map { idx in
+            SpeechSegment(
+                id: "mix-\(idx)", chapterID: "ch", sourceParagraphIndex: idx,
+                sourceUTF16Range: NSRange(location: idx * 3, length: 2),
+                text: "混\(idx)。",
+                estimatedDuration: 2.5
+            )
+        }
+        let resolvedProfiles = Dictionary(uniqueKeysWithValues: segments.enumerated().map { idx, segment in
+            (segment.id, idx % 2 == 0 ? profileFast : profileUnknown)
+        })
+        let plan = await coordinator.makePrefetchPlan(
+            for: segments,
+            profile: profileFast,
+            resolvedProfiles: resolvedProfiles
+        )
+        #expect(plan.decision.segmentCount == 6)
+        #expect(plan.decision.bufferDuration == 15)
+        #expect(plan.segments.count == 6)
+
+        let gate = SynthesisGate()
+        let prefetchProvider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
+            await gate.wait()
+            return .audio(TTSAudioArtifact(audioData: Self.opaqueAudioBytes, format: request.format))
+        })
+        let resolvedProviders: [String: any TTSProvider] = Dictionary(
+            uniqueKeysWithValues: segments.map { ($0.id, prefetchProvider as any TTSProvider) }
+        )
+        await coordinator.schedulePrefetch(
+            plan: plan,
+            profile: profileFast,
+            provider: prefetchProvider,
+            sessionGeneration: 2,
+            resolvedProfiles: resolvedProfiles,
+            resolvedProviders: resolvedProviders
+        )
+        await waitUntil("混合未知 profile 的真实调度保留冷启动 6 段") {
+            prefetchProvider.synthesisCount == 6
+        }
+        #expect(await coordinator.debugPrefetchCount() == 6)
+        #expect(prefetchProvider.synthesisCount == 6)
+        let handles = await coordinator.debugPrefetchCompletionHandles()
+        await gate.open()
+        for handle in handles {
+            await handle.waitForCompletion()
+        }
+    }
 }

@@ -163,15 +163,23 @@ struct PrefetchWindowPolicy: Sendable, Equatable {
                 bufferDuration: targetBufferDuration
             )
         }
-        var count = segmentCount(segments: segments, hardMaximum: hardMaximum, buffer: maxBuffer)
+        // 混合角色中任一相关 profile 尚无样本时，不能只按已知快引擎缓冲截断：
+        // 用原冷启动覆盖（前 coldStart 段累计时长）抬升统一有效缓冲，仍受 targetBufferDuration 硬上限约束。
+        // 最终段数与实际计划共用同一有效缓冲，避免 decision 与 plan 不一致。
+        var effectiveBuffer = maxBuffer
         if hasUnknownProfile {
-            count = max(count, min(hardMaximum, max(coldStartSegmentCount, 1)))
+            let protectedCount = min(hardMaximum, max(coldStartSegmentCount, 1))
+            let coldCoverage = segments.prefix(protectedCount).reduce(0.0) {
+                $0 + max($1.estimatedDuration, 0.1)
+            }
+            effectiveBuffer = max(effectiveBuffer, min(targetBufferDuration, coldCoverage))
         }
+        let count = segmentCount(segments: segments, hardMaximum: hardMaximum, buffer: effectiveBuffer)
         return PrefetchWindowDecision(
             segmentCount: count,
             sampleCount: maxSampleCount,
             medianLatency: drivingLatency,
-            bufferDuration: maxBuffer
+            bufferDuration: effectiveBuffer
         )
     }
 
