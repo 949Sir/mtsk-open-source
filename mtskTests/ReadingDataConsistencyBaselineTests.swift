@@ -1746,6 +1746,15 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
             },
             markProgressSanitizeCompleted: {
                 try? await database.markMigrationApplied(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+            },
+            progressSanitizeGeneration: {
+                (try? await database.migrationGeneration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)) ?? 0
+            },
+            markProgressSanitizeCompletedIfGenerationMatches: { expectedGeneration in
+                (try? await database.markMigrationApplied(
+                    SanitizeReadingDataUseCase.progressSanitizeMigrationID,
+                    expectingGeneration: expectedGeneration
+                )) ?? false
             }
         )
 
@@ -1846,6 +1855,242 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         XCTAssertFalse(markerAfterConflict, "存在未解决的目标冲突时不得标记修复完成")
 
         await database.closeForAppReset()
+    }
+
+    /// B16 跨阶段与提交间隙交错回归：
+    /// 1) 首次冷库（尚无完成标记）先完成 critical，再由外部恢复插入脏 ID，随后 execute 必须识别代次变更并重新扫描修复，不得消费旧交接直接标完成；
+    /// 2) 最后一次扫描完成后、写入完成标记前的间隙若发生外部写入，原子代次校验必须拒绝落标记，且下一次启动自动重扫自愈；
+    /// 3) critical 扫描期间发生外部写入（saveReplacingNewer）同样导致代次递增，execute 必须放弃旧交接并修复脏行。
+    func testB16ProgressSanitizeGenerationGuardAcrossHandoffAndMarkerCommitGap() async throws {
+        let t100 = Date(timeIntervalSince1970: 1_736_075_100)
+
+        // 场景 1：首次冷库完成 critical -> 外部备份恢复插入未扫描脏 ID -> execute
+        do {
+            let (database, cleanup) = try makeTempDatabase(prefix: "b16-gen-handoff")
+            defer { cleanup() }
+
+            let baseProgressRepo = SQLiteProgressRepository(database: database)
+            let cacheRepo = SQLiteCacheRepository(database: database)
+            let spyProgressRepo = CountingSanitizeProgressRepo(base: baseProgressRepo)
+
+            let structuralOnlyID = "src::https://fixture.invalid/novel/777.html"
+            try await baseProgressRepo.save(ReadingProgressEntry(
+                bookID: structuralOnlyID,
+                bookTitle: "冷库结构书",
+                author: "作者",
+                coverURL: "",
+                coverLocalPath: "",
+                chapterURL: "https://fixture.invalid/novel/777.html",
+                chapterTitle: "目录",
+                offset: 0,
+                createdAt: t100,
+                updatedAt: t100,
+                locator: nil,
+                isInBookshelf: true
+            ))
+
+            let useCase = SanitizeReadingDataUseCase(
+                cacheRepository: cacheRepo,
+                progressRepository: spyProgressRepo,
+                logger: AppLogger(),
+                isCacheSanitizeCompleted: { true },
+                markCacheSanitizeCompleted: {},
+                isProgressSanitizeCompleted: {
+                    (try? await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)) ?? false
+                },
+                progressSanitizeGeneration: {
+                    (try? await database.migrationGeneration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)) ?? 0
+                },
+                markProgressSanitizeCompletedIfGenerationMatches: { expectedGeneration in
+                    (try? await database.markMigrationApplied(
+                        SanitizeReadingDataUseCase.progressSanitizeMigrationID,
+                        expectingGeneration: expectedGeneration
+                    )) ?? false
+                }
+            )
+
+            let initialMarker = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+            XCTAssertFalse(initialMarker)
+            _ = await useCase.executeCriticalProgressRepairs()
+            let narrowAfterCritical = await spyProgressRepo.narrowScanCount
+            XCTAssertEqual(narrowAfterCritical, 1)
+
+            // 在冷库（完成标记尚不存在）下于 critical 与 execute 之间插入历史脏 ID。
+            let restoredDirtyID = "src::https://fixture.invalid/books/from-old-backup\nline2"
+            let restoredCleanID = "src::https://fixture.invalid/books/from-old-backup"
+            _ = try await baseProgressRepo.mergeFromSelectiveBackup(
+                SelectiveBackupProgressMergeInput(
+                    bookID: restoredDirtyID,
+                    bookTitle: "交错插入旧备份书",
+                    author: "作者",
+                    coverURL: "",
+                    chapterURL: "https://fixture.invalid/books/from-old-backup/ch-1",
+                    chapterTitle: "第一章",
+                    offset: 0,
+                    createdAt: t100,
+                    updatedAt: t100,
+                    locator: nil
+                ),
+                mode: .readingProgress
+            )
+            let generationAfterBackup = try await database.migrationGeneration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+            XCTAssertGreaterThan(generationAfterBackup, 0, "冷库中外部写入即使删除不存在标记也必须递增库内代次")
+
+            let report = await useCase.execute()
+            let narrowAfterExecute = await spyProgressRepo.narrowScanCount
+            XCTAssertEqual(narrowAfterExecute, 2, "代次变更后 execute 不得消费旧交接，必须重新窄扫描")
+            XCTAssertEqual(report.repairedProgressCount, 2)
+            let remainingDirty = try await baseProgressRepo.fetch(bookID: restoredDirtyID)
+            let healedClean = try await baseProgressRepo.fetch(bookID: restoredCleanID)
+            XCTAssertNil(remainingDirty, "交错插入的脏行不得残留在库中")
+            XCTAssertNotNil(healedClean)
+            let fetchedStructural = try await baseProgressRepo.fetch(bookID: structuralOnlyID)
+            let repairedStructural = try XCTUnwrap(fetchedStructural)
+            XCTAssertEqual(repairedStructural.chapterTitle, "冷库结构书")
+            let markerAfterHeal = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+            XCTAssertTrue(markerAfterHeal)
+
+            await database.closeForAppReset()
+        }
+
+        // 场景 2：最后一次扫描与修复结束后、写入完成标记前的间隙插入外部备份脏 ID -> 原子校验拒绝落标记，下次启动自动自愈。
+        do {
+            let (database, cleanup) = try makeTempDatabase(prefix: "b16-gen-commit-gap")
+            defer { cleanup() }
+
+            let baseProgressRepo = SQLiteProgressRepository(database: database)
+            let cacheRepo = SQLiteCacheRepository(database: database)
+            let spyProgressRepo = CountingSanitizeProgressRepo(base: baseProgressRepo)
+            let injectedFlag = LockedCounter()
+
+            let gapDirtyID = "src::https://fixture.invalid/books/gap-backup\nline2"
+            let gapCleanID = "src::https://fixture.invalid/books/gap-backup"
+
+            let useCase = SanitizeReadingDataUseCase(
+                cacheRepository: cacheRepo,
+                progressRepository: spyProgressRepo,
+                logger: AppLogger(),
+                isCacheSanitizeCompleted: { true },
+                markCacheSanitizeCompleted: {},
+                isProgressSanitizeCompleted: {
+                    (try? await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)) ?? false
+                },
+                progressSanitizeGeneration: {
+                    (try? await database.migrationGeneration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)) ?? 0
+                },
+                markProgressSanitizeCompletedIfGenerationMatches: { expectedGeneration in
+                    if injectedFlag.value == 0 {
+                        injectedFlag.increment()
+                        _ = try? await baseProgressRepo.saveFromBackup(
+                            ReadingProgressEntry(
+                                bookID: gapDirtyID,
+                                bookTitle: "提交间隙备份书",
+                                author: "作者",
+                                coverURL: "",
+                                coverLocalPath: "",
+                                chapterURL: "https://fixture.invalid/books/gap-backup/ch-1",
+                                chapterTitle: "第一章",
+                                offset: 0,
+                                createdAt: t100,
+                                updatedAt: t100,
+                                locator: nil,
+                                isInBookshelf: true
+                            ),
+                            keepingExisting: false
+                        )
+                    }
+                    return (try? await database.markMigrationApplied(
+                        SanitizeReadingDataUseCase.progressSanitizeMigrationID,
+                        expectingGeneration: expectedGeneration
+                    )) ?? false
+                }
+            )
+
+            _ = await useCase.executeCriticalProgressRepairs()
+            _ = await useCase.execute()
+
+            let markerAfterGap = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+            XCTAssertFalse(markerAfterGap, "最后一次扫描到提交标记间隙发生外部写入时，原子代次校验必须拒绝标记完成")
+            let dirtyStillWaiting = try await baseProgressRepo.fetch(bookID: gapDirtyID)
+            XCTAssertNotNil(dirtyStillWaiting)
+
+            // 模拟下一次启动：未标完成，自动重扫并修复间隙脏行，之后成功写入完成标记。
+            await spyProgressRepo.resetCounts()
+            let nextCritical = await useCase.executeCriticalProgressRepairs()
+            _ = await useCase.execute()
+            XCTAssertEqual(nextCritical, 1)
+            let dirtyAfterNextLaunch = try await baseProgressRepo.fetch(bookID: gapDirtyID)
+            let cleanAfterNextLaunch = try await baseProgressRepo.fetch(bookID: gapCleanID)
+            XCTAssertNil(dirtyAfterNextLaunch)
+            XCTAssertNotNil(cleanAfterNextLaunch)
+            let markerAfterNextLaunch = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+            XCTAssertTrue(markerAfterNextLaunch)
+
+            await database.closeForAppReset()
+        }
+
+        // 场景 3：critical 扫描返回快照后（扫描期间）发生 saveReplacingNewer 外部写入 -> execute 识别代次变化并修复。
+        do {
+            let (database, cleanup) = try makeTempDatabase(prefix: "b16-gen-during-scan")
+            defer { cleanup() }
+
+            let baseProgressRepo = SQLiteProgressRepository(database: database)
+            let cacheRepo = SQLiteCacheRepository(database: database)
+            let scanDirtyID = "src::https://fixture.invalid/books/during-scan\nline2"
+            let scanCleanID = "src::https://fixture.invalid/books/during-scan"
+            let spyProgressRepo = CountingSanitizeProgressRepo(base: baseProgressRepo) { scanIndex in
+                guard scanIndex == 1 else { return }
+                try await baseProgressRepo.saveReplacingNewer(ReadingProgressEntry(
+                    bookID: scanDirtyID,
+                    bookTitle: "扫描期间恢复书",
+                    author: "作者",
+                    coverURL: "",
+                    coverLocalPath: "",
+                    chapterURL: "https://fixture.invalid/books/during-scan/ch-1",
+                    chapterTitle: "第一章",
+                    offset: 0,
+                    createdAt: t100,
+                    updatedAt: t100,
+                    locator: nil,
+                    isInBookshelf: true
+                ))
+            }
+
+            let useCase = SanitizeReadingDataUseCase(
+                cacheRepository: cacheRepo,
+                progressRepository: spyProgressRepo,
+                logger: AppLogger(),
+                isCacheSanitizeCompleted: { true },
+                markCacheSanitizeCompleted: {},
+                isProgressSanitizeCompleted: {
+                    (try? await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)) ?? false
+                },
+                progressSanitizeGeneration: {
+                    (try? await database.migrationGeneration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)) ?? 0
+                },
+                markProgressSanitizeCompletedIfGenerationMatches: { expectedGeneration in
+                    (try? await database.markMigrationApplied(
+                        SanitizeReadingDataUseCase.progressSanitizeMigrationID,
+                        expectingGeneration: expectedGeneration
+                    )) ?? false
+                }
+            )
+
+            let criticalRepaired = await useCase.executeCriticalProgressRepairs()
+            XCTAssertEqual(criticalRepaired, 0)
+            let executeReport = await useCase.execute()
+            XCTAssertEqual(executeReport.repairedProgressCount, 1)
+            let narrowScans = await spyProgressRepo.narrowScanCount
+            XCTAssertEqual(narrowScans, 2)
+            let dirtyRemaining = try await baseProgressRepo.fetch(bookID: scanDirtyID)
+            let cleanSaved = try await baseProgressRepo.fetch(bookID: scanCleanID)
+            XCTAssertNil(dirtyRemaining)
+            XCTAssertNotNil(cleanSaved)
+            let markerFinal = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+            XCTAssertTrue(markerFinal)
+
+            await database.closeForAppReset()
+        }
     }
 
     // MARK: - B16 (D04): 旧章节缓存主键游标分批清理（边删不跳行 + 失败不标完成）
@@ -3226,12 +3471,17 @@ private actor HookedSelectiveBackupProgressRepo: ProgressRepositoryProtocol {
 
 private actor CountingSanitizeProgressRepo: ProgressRepositoryProtocol {
     private let base: any ProgressRepositoryProtocol
+    private let onAfterNarrowScan: (@Sendable (Int) async throws -> Void)?
     private(set) var fetchAllCount = 0
     private(set) var narrowScanCount = 0
     private(set) var singleFetchCount = 0
 
-    init(base: any ProgressRepositoryProtocol) {
+    init(
+        base: any ProgressRepositoryProtocol,
+        onAfterNarrowScan: (@Sendable (Int) async throws -> Void)? = nil
+    ) {
         self.base = base
+        self.onAfterNarrowScan = onAfterNarrowScan
     }
 
     func resetCounts() {
@@ -3257,7 +3507,12 @@ private actor CountingSanitizeProgressRepo: ProgressRepositoryProtocol {
 
     func fetchProgressRepairScanRows() async throws -> [ProgressRepairScanRow] {
         narrowScanCount += 1
-        return try await base.fetchProgressRepairScanRows()
+        let scanIndex = narrowScanCount
+        let rows = try await base.fetchProgressRepairScanRows()
+        if let onAfterNarrowScan {
+            try await onAfterNarrowScan(scanIndex)
+        }
+        return rows
     }
 
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] {

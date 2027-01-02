@@ -566,6 +566,7 @@ struct SanitizeReadingDataUseCase: Sendable {
         struct CriticalPassHandoff: Sendable {
             let structuralCandidateIDs: [String]
             let hadIncompleteOrConflict: Bool
+            let capturedGeneration: Int64
         }
 
         private var handoff: CriticalPassHandoff?
@@ -591,6 +592,8 @@ struct SanitizeReadingDataUseCase: Sendable {
     private let markCacheSanitizeCompleted: (@Sendable () async -> Void)?
     private let isProgressSanitizeCompleted: (@Sendable () async -> Bool)?
     private let markProgressSanitizeCompleted: (@Sendable () async -> Void)?
+    private let progressSanitizeGeneration: (@Sendable () async -> Int64)?
+    private let markProgressSanitizeCompletedIfGenerationMatches: (@Sendable (Int64) async -> Bool)?
     private let cacheBatchSize: Int
     private let sessionState = SessionState()
 
@@ -602,6 +605,8 @@ struct SanitizeReadingDataUseCase: Sendable {
         markCacheSanitizeCompleted: (@Sendable () async -> Void)? = nil,
         isProgressSanitizeCompleted: (@Sendable () async -> Bool)? = nil,
         markProgressSanitizeCompleted: (@Sendable () async -> Void)? = nil,
+        progressSanitizeGeneration: (@Sendable () async -> Int64)? = nil,
+        markProgressSanitizeCompletedIfGenerationMatches: (@Sendable (Int64) async -> Bool)? = nil,
         cacheBatchSize: Int = SanitizeReadingDataUseCase.defaultCacheBatchSize
     ) {
         self.cacheRepository = cacheRepository
@@ -611,6 +616,8 @@ struct SanitizeReadingDataUseCase: Sendable {
         self.markCacheSanitizeCompleted = markCacheSanitizeCompleted
         self.isProgressSanitizeCompleted = isProgressSanitizeCompleted
         self.markProgressSanitizeCompleted = markProgressSanitizeCompleted
+        self.progressSanitizeGeneration = progressSanitizeGeneration
+        self.markProgressSanitizeCompletedIfGenerationMatches = markProgressSanitizeCompletedIfGenerationMatches
         self.cacheBatchSize = max(1, cacheBatchSize)
     }
 
@@ -623,10 +630,12 @@ struct SanitizeReadingDataUseCase: Sendable {
             if await (isProgressSanitizeCompleted?() ?? false) {
                 return 0
             }
+            let scanGeneration = await (progressSanitizeGeneration?() ?? 0)
             let identityPass = try await runIdentityScanPass()
             await sessionState.store(.init(
                 structuralCandidateIDs: identityPass.structuralCandidateIDs,
-                hadIncompleteOrConflict: identityPass.hadIncompleteOrConflict
+                hadIncompleteOrConflict: identityPass.hadIncompleteOrConflict,
+                capturedGeneration: scanGeneration
             ))
             if identityPass.conflictCount > 0 {
                 let conflicts = identityPass.conflictCount
@@ -707,12 +716,19 @@ struct SanitizeReadingDataUseCase: Sendable {
             if await !(isProgressSanitizeCompleted?() ?? false) {
                 var hadIncompleteOrConflict = false
                 let structuralCandidateIDs: [String]
-                if let handoff = await sessionState.take() {
-                    // 复用启动阶段关键修复的轻量扫描结果：仅按需拉取剩余结构修复候选 ID，不再二次扫表。
+                let scanGeneration: Int64
+                let currentGeneration = await (progressSanitizeGeneration?() ?? 0)
+                if let handoff = await sessionState.take(),
+                   handoff.capturedGeneration == currentGeneration {
+                    // 复用启动阶段关键修复的轻量扫描结果：仅在期间未发生外部恢复写入（代次一致）时
+                    // 复用候选 ID，不再二次扫表。
+                    scanGeneration = handoff.capturedGeneration
                     hadIncompleteOrConflict = handoff.hadIncompleteOrConflict
                     structuralCandidateIDs = handoff.structuralCandidateIDs
                 } else {
-                    // 独立调用 execute()：执行单次 7 列轻量扫描，按原顺序先做身份归一化再做结构修复。
+                    // 独立调用 execute() 或交接期间库内修复代次已递增：
+                    // 在新代次下重新执行单次 7 列轻量扫描，先做身份归一化再做结构修复。
+                    scanGeneration = await (progressSanitizeGeneration?() ?? 0)
                     let identityPass = try await runIdentityScanPass()
                     repairedProgressCount += identityPass.repairedCount
                     conflictProgressCount += identityPass.conflictCount
@@ -730,7 +746,11 @@ struct SanitizeReadingDataUseCase: Sendable {
                 hadIncompleteOrConflict = hadIncompleteOrConflict || structuralPass.hadIncompleteOrConflict
 
                 if !hadIncompleteOrConflict {
-                    await markProgressSanitizeCompleted?()
+                    if let markProgressSanitizeCompletedIfGenerationMatches {
+                        _ = await markProgressSanitizeCompletedIfGenerationMatches(scanGeneration)
+                    } else {
+                        await markProgressSanitizeCompleted?()
+                    }
                 }
             } else {
                 await sessionState.clear()

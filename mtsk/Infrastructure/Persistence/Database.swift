@@ -147,6 +147,36 @@ actor Database {
         return try Self.migrationApplied(id, dbPointer: dbPointer)
     }
 
+    nonisolated static func migrationGenerationKey(for id: String) -> String {
+        "\(id)#generation"
+    }
+
+    /// 清除迁移完成标记并递增库内代次：即使在首次冷库（完成标记尚不存在）下触发外部写入，
+    /// 也会留下可被原子提交校验察觉的代次递增痕迹。
+    nonisolated static func clearMigrationStatements(_ id: String) -> [SQLiteStatement] {
+        [
+            SQLiteStatement(
+                "DELETE FROM schema_migrations WHERE id = ?;",
+                bindings: [.text(id)]
+            ),
+            SQLiteStatement(
+                """
+                INSERT INTO schema_migrations (id, applied_at) VALUES (?, 1)
+                ON CONFLICT(id) DO UPDATE SET applied_at = applied_at + 1;
+                """,
+                bindings: [.text(migrationGenerationKey(for: id))]
+            )
+        ]
+    }
+
+    func migrationGeneration(_ id: String) throws -> Int64 {
+        let rows = try query(
+            "SELECT CAST(applied_at AS INTEGER) AS gen FROM schema_migrations WHERE id = ? LIMIT 1;",
+            bindings: [.text(Self.migrationGenerationKey(for: id))]
+        )
+        return rows.first?.integer("gen") ?? 0
+    }
+
     func markMigrationApplied(_ id: String) throws {
         try execute(
             "INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES (?, ?);",
@@ -154,11 +184,25 @@ actor Database {
         )
     }
 
+    /// 在单事务内原子校验当前修复代次仍等于扫描前捕获的 `expectedGeneration` 后才写入完成标记；
+    /// 若扫描期间、两阶段交接间隙或最后一次扫描到写标记间隙发生过外部写入，则拒绝标完成并返回 `false`。
+    @discardableResult
+    func markMigrationApplied(_ id: String, expectingGeneration expectedGeneration: Int64) throws -> Bool {
+        try withTransaction { db in
+            let currentGeneration = try db.migrationGeneration(id)
+            guard currentGeneration == expectedGeneration else { return false }
+            try db.execute(
+                "INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES (?, ?);",
+                bindings: [.text(id), .double(Date().timeIntervalSince1970)]
+            )
+            return true
+        }
+    }
+
     func clearMigration(_ id: String) throws {
-        try execute(
-            "DELETE FROM schema_migrations WHERE id = ?;",
-            bindings: [.text(id)]
-        )
+        for statement in Self.clearMigrationStatements(id) {
+            try execute(statement.sql, bindings: statement.bindings)
+        }
     }
 
     /// Guarded immediate transaction for transient source-switch replacement.
