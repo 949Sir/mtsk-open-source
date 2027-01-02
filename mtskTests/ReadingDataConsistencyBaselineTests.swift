@@ -2748,6 +2748,133 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         await database.closeForAppReset()
     }
 
+    // MARK: - B50 (D09): 实测查询索引迁移计划与正文缓存先算总量再分批 LRU 淘汰
+
+    func testB50D09QueryIndexesAndStagedChapterCacheLRUPrune() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b50-d09-indexes-prune")
+        defer { cleanup() }
+
+        let tempCacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("b50-d09-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempCacheDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempCacheDir) }
+
+        // 1. 确认 D09 索引迁移已落库且 3 个索引全部存在并被核心查询计划命中。
+        let applied = try await database.hasAppliedMigration(Database.dataAccessQueryIndexesMigrationID)
+        XCTAssertTrue(applied)
+
+        let indexRows = try await database.query(
+            """
+            SELECT name FROM sqlite_master
+            WHERE type = 'index' AND name IN (
+                'idx_reading_progress_updated',
+                'idx_chapter_list_cache_source_fetched',
+                'idx_chapter_cache_lru'
+            );
+            """
+        )
+        XCTAssertEqual(
+            Set(indexRows.map { $0.string("name") }),
+            [
+                "idx_reading_progress_updated",
+                "idx_chapter_list_cache_source_fetched",
+                "idx_chapter_cache_lru"
+            ]
+        )
+
+        func planDetail(for sql: String) async throws -> String {
+            let rows = try await database.query("EXPLAIN QUERY PLAN \(sql)")
+            return rows.map { $0.string("detail") }.joined(separator: " | ")
+        }
+
+        let progressPlan = try await planDetail(
+            for: "SELECT * FROM reading_progress WHERE chapter_url != '' AND book_id != '' ORDER BY updated_at DESC, id ASC LIMIT 1;"
+        )
+        XCTAssertTrue(progressPlan.contains("idx_reading_progress_updated"), "实际计划: \(progressPlan)")
+
+        let tocPlan = try await planDetail(
+            for: "SELECT id FROM chapter_list_cache WHERE source_id = 's1' ORDER BY (instr(chapters_json, 'probe123') > 0) DESC, fetched_at DESC, id ASC LIMIT 100;"
+        )
+        XCTAssertTrue(tocPlan.contains("idx_chapter_list_cache_source_fetched"), "实际计划: \(tocPlan)")
+
+        let pruneSeekPlan = try await planDetail(
+            for: "SELECT id, byte_count, last_access_at, fetched_at FROM chapter_cache WHERE (last_access_at, fetched_at, id) > (0, 0, '') ORDER BY last_access_at ASC, fetched_at ASC, id ASC LIMIT 256;"
+        )
+        XCTAssertTrue(pruneSeekPlan.contains("idx_chapter_cache_lru"), "实际计划: \(pruneSeekPlan)")
+
+        // 2. 正文缓存跨多批（300 条 > 256 批上限，含同时间戳并列与受保护条目）：
+        // 未超限时零通知零删除；超限时按 LRU 精确分批裁剪，保留全部受保护行与共享载荷并仅发 1 次通知。
+        let fileStore = ChapterContentFileStore(rootURL: tempCacheDir)
+        let cacheRepo = SQLiteCacheRepository(database: database, fileStore: fileStore)
+        let baseDate = Date(timeIntervalSince1970: 1_736_400_000)
+        var allIDs: [String] = []
+        allIDs.reserveCapacity(300)
+
+        for idx in 0..<300 {
+            let padded = String(format: "%04d", idx)
+            let url = "https://d09.example/book/ch-\(padded)"
+            let content = "chapter-\(padded)-" + String(repeating: "正", count: 40)
+            let entry = ChapterCacheEntry(
+                sourceID: "s-d09",
+                chapterURL: url,
+                bookURL: "https://d09.example/book",
+                title: "第 \(idx) 章",
+                rawContent: content,
+                cleanContent: content,
+                fetchedAt: baseDate.addingTimeInterval(Double(idx / 5))
+            )
+            try await cacheRepo.save(entry)
+            allIDs.append(entry.id)
+        }
+        // 制造确定的跨批同时间戳分布（每 5 条共享 last_access_at 与 fetched_at，按 id ASC 决胜）
+        try await database.withTransaction { db in
+            for (idx, id) in allIDs.enumerated() {
+                let ts = baseDate.timeIntervalSince1970 + Double(idx / 5)
+                try db.execute(
+                    "UPDATE chapter_cache SET last_access_at = ?, fetched_at = ? WHERE id = ?;",
+                    bindings: [.double(ts), .double(ts), .text(id)]
+                )
+            }
+        }
+
+        let totalBefore = try await cacheRepo.contentBytes()
+        XCTAssertGreaterThan(totalBefore, 0)
+
+        let notifyCounter = LockedCounter()
+        let observer = NotificationCenter.default.addObserver(
+            forName: SQLiteCacheRepository.chapterContentDidChange,
+            object: cacheRepo,
+            queue: nil
+        ) { _ in
+            notifyCounter.increment()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        // 2a. 未超限时直接返回，零删除、零通知。
+        try await cacheRepo.pruneChapterContentCache(maxBytes: Int(totalBefore) + 1_024, keeping: [])
+        XCTAssertEqual(notifyCounter.value, 0)
+        let countAfterNoOp = try await cacheRepo.count()
+        XCTAssertEqual(countAfterNoOp, 300)
+
+        // 2b. 超限时跨 256 批淘汰至仅留受保护条目（含首条与跨批边界条目）+ 最新的几条，且仅广播 1 次通知。
+        let protected: Set<String> = [allIDs[0], allIDs[255], allIDs[256]]
+        let rowByteSize = Int(totalBefore) / 300
+        let targetBudget = rowByteSize * 10
+        try await cacheRepo.pruneChapterContentCache(maxBytes: targetBudget, keeping: protected)
+
+        XCTAssertEqual(notifyCounter.value, 1, "跨多批淘汰仍须单次事务删除并仅广播 1 次变化通知")
+        let remainingRows = try await database.query("SELECT id FROM chapter_cache ORDER BY id ASC;")
+        let remainingIDs = Set(remainingRows.map { $0.string("id") })
+        XCTAssertTrue(protected.isSubset(of: remainingIDs), "全部受保护章节必须完整保留")
+        XCTAssertTrue(remainingIDs.contains(allIDs[299]), "最新访问的章节必须保留")
+        XCTAssertFalse(remainingIDs.contains(allIDs[1]), "最旧未保护章节应被优先淘汰")
+        XCTAssertFalse(remainingIDs.contains(allIDs[260]), "第二批较旧未保护章节也应被跨批游标淘汰")
+        let totalAfter = try await cacheRepo.contentBytes()
+        XCTAssertLessThanOrEqual(Int(totalAfter), targetBudget)
+
+        await database.closeForAppReset()
+    }
+
     // MARK: - Helpers
 
     private func makeTempDatabase(prefix: String) throws -> (Database, () -> Void) {

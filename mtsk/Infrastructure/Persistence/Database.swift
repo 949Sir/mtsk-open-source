@@ -53,6 +53,8 @@ actor Database {
     private static let readingDailyStatsMigrationID = "016_reading_daily_stats"
     /// 推荐画像本地分类：只加新表，键为归一化书名+作者，老数据无分类时回退候选池反查。
     private static let bookCategoryMigrationID = "018_book_category"
+    /// D09 实测查询索引：进度时间序、目录按来源抓取序与正文缓存 LRU 淘汰序（幂等建索引，不改表结构）。
+    static let dataAccessQueryIndexesMigrationID = "021_data_access_query_indexes_v1"
 
     private var dbPointer: OpaquePointer?
     private var unavailableMessage: String?
@@ -696,6 +698,35 @@ actor Database {
                 )
                 try execute(
                     "INSERT INTO schema_migrations (id, applied_at) VALUES ('\(bookmarkAnchorMigrationID)', \(Date().timeIntervalSince1970));",
+                    dbPointer: dbPointer
+                )
+            }
+
+            // D09：仅添加经查询计划与读写对照实测有收益的 3 个索引（幂等，旧库升级无损兼容）。
+            if try migrationApplied(dataAccessQueryIndexesMigrationID, dbPointer: dbPointer) == false {
+                try execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_reading_progress_updated
+                    ON reading_progress(updated_at DESC, id ASC);
+                    """,
+                    dbPointer: dbPointer
+                )
+                try execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_chapter_list_cache_source_fetched
+                    ON chapter_list_cache(source_id, fetched_at DESC, id ASC);
+                    """,
+                    dbPointer: dbPointer
+                )
+                try execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_chapter_cache_lru
+                    ON chapter_cache(last_access_at ASC, fetched_at ASC, id ASC);
+                    """,
+                    dbPointer: dbPointer
+                )
+                try execute(
+                    "INSERT INTO schema_migrations (id, applied_at) VALUES ('\(dataAccessQueryIndexesMigrationID)', \(Date().timeIntervalSince1970));",
                     dbPointer: dbPointer
                 )
             }
