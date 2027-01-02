@@ -253,7 +253,8 @@ struct PrefetchWindowAdaptiveTests {
             )
         }
         let slowSamples = await coordinator.debugSynthesisLatencySamples(for: profileA.id)
-        #expect(slowSamples == [6, 6])
+        #expect(slowSamples.count == 2)
+        #expect(slowSamples.allSatisfy { abs($0 - 6) < 1e-9 })
 
         // 快引擎 profile B：样本与 A 隔离，窗口收缩到 4 段。
         for suffix in ["一", "二"] {
@@ -266,7 +267,8 @@ struct PrefetchWindowAdaptiveTests {
             )
         }
         let fastSamples = await coordinator.debugSynthesisLatencySamples(for: profileB.id)
-        #expect(fastSamples == [0.2, 0.2])
+        #expect(fastSamples.count == 2)
+        #expect(fastSamples.allSatisfy { abs($0 - 0.2) < 1e-9 })
 
         let segments = makeSegments(count: 20, duration: 2.5)
         let slowDecision = await coordinator.prefetchWindowDecision(for: segments, profile: profileA)
