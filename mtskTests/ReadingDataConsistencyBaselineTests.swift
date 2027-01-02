@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import mtsk
@@ -2249,6 +2250,132 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         await database.closeForAppReset()
     }
 
+    // MARK: - B29 (D07b): CatalogCacheMarks 依赖解耦（通知身份/来源过滤收敛装配层 + 代次取消）
+
+    @MainActor
+    func testB29D07bCatalogCacheMarksDependenciesIsolatesRepoIdentitySourceFilterAndCoordinatorCancellation() async throws {
+        let token = UUID().uuidString
+        let dbA = "b29-d07b-a-\(token).sqlite"
+        let dbB = "b29-d07b-b-\(token).sqlite"
+        let appSupportDir = try XCTUnwrap(
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ).appendingPathComponent("mtsk", isDirectory: true)
+        defer {
+            for filename in [dbA, dbB] {
+                for suffix in ["", "-wal", "-shm"] {
+                    try? FileManager.default.removeItem(at: appSupportDir.appendingPathComponent(filename + suffix))
+                }
+            }
+        }
+
+        let containerA = DependencyContainer(databaseFilename: dbA)
+        let containerB = DependencyContainer(databaseFilename: dbB)
+
+        let depsA = containerA.catalogCacheMarksDependencies
+        var receivedCount = 0
+        var cancellables = Set<AnyCancellable>()
+        depsA.changesPublisher("src-alpha")
+            .sink { receivedCount += 1 }
+            .store(in: &cancellables)
+
+        // 1. 无关仓库实例（containerB）同来源或全局广播不得误触发 containerA 订阅。
+        await containerB.cacheRepository.notifyChapterContentChange(sourceID: "src-alpha")
+        await containerB.cacheRepository.notifyChapterContentChange(sourceID: nil)
+        XCTAssertEqual(receivedCount, 0, "不同仓库实例的缓存通知不得误触发当前容器控件")
+
+        // 2. 同仓库不同来源通知不得误触发。
+        await containerA.cacheRepository.notifyChapterContentChange(sourceID: "src-beta")
+        XCTAssertEqual(receivedCount, 0, "无关来源通知不得触发刷新")
+
+        // 3. 同仓库同来源通知与清库全局广播（sourceID == nil）均正确送达。
+        await containerA.cacheRepository.notifyChapterContentChange(sourceID: "src-alpha")
+        XCTAssertEqual(receivedCount, 1)
+        await containerA.cacheRepository.notifyChapterContentChange(sourceID: nil)
+        XCTAssertEqual(receivedCount, 2)
+
+        // 4. 查询动作正确透传 sourceID / bookURL 并识别已缓存章节。
+        let chapter = ChapterItem(
+            sourceID: "src-alpha",
+            title: "第一章",
+            url: "https://alpha.example/book/1/ch-1",
+            index: 0
+        )
+        let beforeMarks = await depsA.loadCachedChapterIDs("src-alpha", [chapter], "https://alpha.example/book/1")
+        XCTAssertTrue(beforeMarks.isEmpty)
+        try await containerA.cacheRepository.save(ChapterCacheEntry(
+            sourceID: "src-alpha",
+            chapterURL: chapter.url,
+            bookURL: "https://alpha.example/book/1",
+            title: chapter.title,
+            rawContent: "正文",
+            cleanContent: "正文",
+            fetchedAt: Date(timeIntervalSince1970: 1_736_130_000)
+        ))
+        let afterMarks = await depsA.loadCachedChapterIDs("src-alpha", [chapter], "https://alpha.example/book/1")
+        XCTAssertEqual(afterMarks, [chapter.id])
+
+        // 5. ReaderCatalogCacheRefreshCoordinator 切源与关闭代次取消：迟到的旧源结果不得覆盖新源结果。
+        let coordinator = ReaderCatalogCacheRefreshCoordinator()
+        var receivedMarks: [Set<String>] = []
+        let slowGate = AsyncGate()
+
+        let reqOldSource = ReaderCatalogCacheRefreshCoordinator.Request(
+            bookID: "book-1",
+            sourceID: "src-alpha",
+            generation: UUID(),
+            bookURL: nil,
+            offsets: nil
+        )
+        let reqNewSource = ReaderCatalogCacheRefreshCoordinator.Request(
+            bookID: "book-1",
+            sourceID: "src-beta",
+            generation: UUID(),
+            bookURL: nil,
+            offsets: nil
+        )
+
+        coordinator.refresh(reqOldSource, load: {
+            await slowGate.wait()
+            return ["stale-alpha-ch1"]
+        }, receive: { marks in
+            receivedMarks.append(marks)
+        })
+
+        // 切至新源后立刻完成，再放行迟到的旧源请求
+        let newDone = expectation(description: "new source refresh delivered")
+        coordinator.refresh(reqNewSource, load: {
+            ["fresh-beta-ch1"]
+        }, receive: { marks in
+            receivedMarks.append(marks)
+            newDone.fulfill()
+        })
+        await fulfillment(of: [newDone], timeout: 2.0)
+
+        await slowGate.open()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(receivedMarks, [["fresh-beta-ch1"]], "切源后迟到的旧源扫描结果必须被代次取消丢弃")
+
+        // 页面关闭 cancel() 丢弃在途扫描
+        let disappearGate = AsyncGate()
+        coordinator.refresh(
+            .init(bookID: "book-2", sourceID: "src-beta", generation: UUID()),
+            load: {
+                await disappearGate.wait()
+                return ["late-after-disappear"]
+            },
+            receive: { marks in
+                receivedMarks.append(marks)
+            }
+        )
+        coordinator.cancel()
+        await disappearGate.open()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(receivedMarks, [["fresh-beta-ch1"]], "退出页面 cancel() 后迟到结果不得回调")
+
+        await containerA.database.closeForAppReset()
+        await containerB.database.closeForAppReset()
+    }
+
     // MARK: - Helpers
 
     private func makeTempDatabase(prefix: String) throws -> (Database, () -> Void) {
@@ -2841,5 +2968,26 @@ private actor CountingReadingHistoryRepo: ReadingHistoryRepositoryProtocol {
 
     func fetchAllBookIDs() async throws -> Set<String> {
         try await base.fetchAllBookIDs()
+    }
+}
+
+private actor AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
     }
 }
