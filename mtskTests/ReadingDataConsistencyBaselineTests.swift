@@ -2108,6 +2108,147 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         await database.closeForAppReset()
     }
 
+    // MARK: - B29 (D07a): 目录回查分步取数（首条命中不搬其余 99 行大字段 + 损坏目录跳过 + 100 条边界）
+
+    func testB29D07aChapterListContainingStagedFetchAvoidsBulkLargeColumnsAndCoversAllBoundaryCases() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b29-d07a-toc")
+        defer { cleanup() }
+
+        let tempCacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("b29-d07a-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempCacheDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempCacheDir) }
+
+        let cacheRepo = SQLiteCacheRepository(
+            database: database,
+            fileStore: ChapterContentFileStore(rootURL: tempCacheDir)
+        )
+        let baseDate = Date(timeIntervalSince1970: 1_736_120_000)
+
+        // 1. 110 份同源大目录：目标位于其中，验证首条命中时仅加载 1 行 JSON 与 1 行 toc_html。
+        let bigPadding = String(repeating: "章节填充内容", count: 800)
+        let bigHTML = "<html><body>" + String(repeating: "<div>filler</div>", count: 120) + "</body></html>"
+        for idx in 0..<109 {
+            let chapters = [
+                ChapterItem(
+                    sourceID: "src-big",
+                    title: "无关章 \(idx)-\(bigPadding.prefix(40))",
+                    url: "https://big.example/other/\(idx)/ch-1.html",
+                    index: 0
+                )
+            ]
+            try await cacheRepo.saveChapterList(ChapterListCacheEntry(
+                sourceID: "src-big",
+                chapterListURL: "https://big.example/other/\(idx)/toc",
+                chapters: chapters,
+                fetchedAt: baseDate.addingTimeInterval(Double(idx + 10)),
+                tocHtml: bigHTML,
+                contextScope: "ctx-other-\(idx)"
+            ))
+        }
+        let targetChapterURL = "https://big.example/book/target12345678.html"
+        try await cacheRepo.saveChapterList(ChapterListCacheEntry(
+            sourceID: "src-big",
+            chapterListURL: "https://big.example/book/target/toc",
+            chapters: [
+                ChapterItem(sourceID: "src-big", title: "目标章节", url: targetChapterURL, index: 0)
+            ],
+            fetchedAt: baseDate,
+            tocHtml: "<html>target-toc</html>",
+            contextScope: "ctx-target"
+        ))
+
+        await cacheRepo.resetChapterListContainingDiagnostics()
+        let hit = try await cacheRepo.fetchChapterListContaining(sourceID: "src-big", chapterURL: targetChapterURL)
+        let hitEntry = try XCTUnwrap(hit)
+        XCTAssertEqual(hitEntry.chapterListURL, "https://big.example/book/target/toc")
+        XCTAssertEqual(hitEntry.tocHtml, "<html>target-toc</html>")
+        XCTAssertEqual(hitEntry.contextScope, "ctx-target")
+        let bigDiag = await cacheRepo.chapterListContainingDiagnostics
+        XCTAssertEqual(bigDiag.candidateIDQueries, 1)
+        XCTAssertEqual(bigDiag.jsonBatchQueries, 1)
+        XCTAssertEqual(bigDiag.jsonRowsLoaded, 1, "首条命中不得把其余 99 行 chapters_json 搬回 Swift")
+        XCTAssertEqual(bigDiag.tocHtmlRowsLoaded, 1, "扫描阶段不得加载未命中行的 toc_html")
+
+        // 2. 损坏目录跳过 + 短地址空探针（< 8 字符）+ JSON 转义斜杠命中
+        let shortChapterURL = "http://a.co/1"
+        let escapedChapterURL = "https://a.co/x/y/z/escaped9999.html"
+        try await cacheRepo.saveChapterList(ChapterListCacheEntry(
+            sourceID: "src-edge",
+            chapterListURL: "https://a.co/book-short/toc",
+            chapters: [ChapterItem(sourceID: "src-edge", title: "短链章", url: shortChapterURL, index: 0)],
+            fetchedAt: baseDate.addingTimeInterval(20),
+            tocHtml: "<p>short-html</p>",
+            contextScope: "ctx-short"
+        ))
+        try await cacheRepo.saveChapterList(ChapterListCacheEntry(
+            sourceID: "src-edge",
+            chapterListURL: "https://a.co/book-escaped/toc",
+            chapters: [ChapterItem(sourceID: "src-edge", title: "转义章", url: escapedChapterURL, index: 0)],
+            fetchedAt: baseDate.addingTimeInterval(10),
+            tocHtml: "<p>escaped-html</p>",
+            contextScope: "ctx-escaped"
+        ))
+        // 插入一条最新但 JSON 损坏的目录行（fetched_at 最大，排在最前）
+        try await database.execute(
+            """
+            INSERT INTO chapter_list_cache (id, source_id, chapter_list_url, chapters_json, fetched_at, toc_html, context_scope)
+            VALUES (?, ?, ?, ?, ?, ?, ?);
+            """,
+            bindings: [
+                .text("src-edge::corrupted-latest"),
+                .text("src-edge"),
+                .text("https://a.co/corrupted/toc"),
+                .text("{corrupted-json"),
+                .double(baseDate.addingTimeInterval(999).timeIntervalSince1970),
+                .text("<p>bad</p>"),
+                .text("")
+            ]
+        )
+
+        XCTAssertEqual(SQLiteCacheRepository.rawJSONProbe(for: shortChapterURL), "")
+        await cacheRepo.resetChapterListContainingDiagnostics()
+        let shortHit = try await cacheRepo.fetchChapterListContaining(sourceID: "src-edge", chapterURL: shortChapterURL)
+        XCTAssertEqual(shortHit?.tocHtml, "<p>short-html</p>")
+        let edgeDiag = await cacheRepo.chapterListContainingDiagnostics
+        XCTAssertEqual(edgeDiag.corruptedRowsSkipped, 1, "损坏目录行应跳过而不阻断后续有效目录命中")
+
+        await cacheRepo.resetChapterListContainingDiagnostics()
+        let escapedHit = try await cacheRepo.fetchChapterListContaining(sourceID: "src-edge", chapterURL: escapedChapterURL)
+        XCTAssertEqual(escapedHit?.tocHtml, "<p>escaped-html</p>")
+        let escapedDiag = await cacheRepo.chapterListContainingDiagnostics
+        XCTAssertEqual(escapedDiag.jsonRowsLoaded, 1)
+        XCTAssertEqual(escapedDiag.tocHtmlRowsLoaded, 1)
+
+        // 3. 100 条范围边界（第 100 条命中、第 101 条不越界、全未命中走分批不退化为 100 次单行查询）
+        for idx in 1...101 {
+            let shortURL = "http://b.co/\(idx)"
+            try await cacheRepo.saveChapterList(ChapterListCacheEntry(
+                sourceID: "src-cap",
+                chapterListURL: "http://b.co/t/\(idx)",
+                chapters: [ChapterItem(sourceID: "src-cap", title: "章 \(idx)", url: shortURL, index: 0)],
+                fetchedAt: baseDate.addingTimeInterval(Double(idx)),
+                tocHtml: "<p>\(idx)</p>"
+            ))
+        }
+        // idx=101 最新（第 1 条），idx=2 为第 100 条，idx=1 为第 101 条（超出 100 条上限）
+        await cacheRepo.resetChapterListContainingDiagnostics()
+        let hundredth = try await cacheRepo.fetchChapterListContaining(sourceID: "src-cap", chapterURL: "http://b.co/2")
+        XCTAssertEqual(hundredth?.tocHtml, "<p>2</p>")
+        let hundredthDiag = await cacheRepo.chapterListContainingDiagnostics
+        XCTAssertLessThanOrEqual(hundredthDiag.jsonBatchQueries, 7, "末条命中应走渐进分批，不得退化为 100 次单行查询")
+        XCTAssertEqual(hundredthDiag.tocHtmlRowsLoaded, 1)
+
+        await cacheRepo.resetChapterListContainingDiagnostics()
+        let overLimit = try await cacheRepo.fetchChapterListContaining(sourceID: "src-cap", chapterURL: "http://b.co/1")
+        XCTAssertNil(overLimit, "保持原有 100 条上限边界")
+        let overLimitDiag = await cacheRepo.chapterListContainingDiagnostics
+        XCTAssertLessThanOrEqual(overLimitDiag.jsonBatchQueries, 7)
+        XCTAssertEqual(overLimitDiag.tocHtmlRowsLoaded, 0)
+
+        await database.closeForAppReset()
+    }
+
     // MARK: - Helpers
 
     private func makeTempDatabase(prefix: String) throws -> (Database, () -> Void) {
