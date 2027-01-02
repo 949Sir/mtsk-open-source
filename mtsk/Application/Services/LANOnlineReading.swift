@@ -543,6 +543,7 @@ final class LANOnlineReading {
     func save(opened: Opened, index: Int, nativeOffset: Int, chapterProgress: Double, expectedRevision: String) async throws -> SavedProgress {
         guard opened.chapters.indices.contains(index), nativeOffset >= 0 else { throw LANReadingError.invalid }
         let chapter = opened.chapters[index]
+        let catalogVersion = LANOnlineChapterSyncResolver.catalogVersion(for: opened.chapters)
         return try await Self.saveProgress(
             using: progress,
             bookID: opened.summary.bookID,
@@ -552,7 +553,8 @@ final class LANOnlineReading {
             index: index,
             nativeOffset: nativeOffset,
             chapterProgress: chapterProgress,
-            expectedRevision: expectedRevision
+            expectedRevision: expectedRevision,
+            catalogVersion: catalogVersion
         )
     }
 
@@ -569,7 +571,8 @@ final class LANOnlineReading {
         index: Int,
         nativeOffset: Int,
         chapterProgress: Double,
-        expectedRevision: String
+        expectedRevision: String,
+        catalogVersion: String? = nil
     ) async throws -> SavedProgress {
         let phase = min(max(chapterProgress, 0), 1)
         let outcome = try await progress.save(
@@ -591,17 +594,23 @@ final class LANOnlineReading {
         )
         switch outcome {
         case .saved(let entry):
-            LastActualReadingStore.shared.record(bookID: entry.bookID, sourceID: sourceID, mediaKind: "text",
+            let committedSourceID = entry.locator?.sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedSourceID = (committedSourceID?.isEmpty == false ? committedSourceID : nil) ?? sourceID
+            let committedChapterURL = entry.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedChapterURL = committedChapterURL.isEmpty ? chapterURL : committedChapterURL
+            LastActualReadingStore.shared.record(bookID: entry.bookID, sourceID: resolvedSourceID, mediaKind: "text",
                 isLocal: false, lastReadAt: entry.updatedAt)
             BookshelfChangeEvent.post(.progressUpdated(bookID: entry.bookID))
             LANExternalProgressSyncEvent.post(
                 LANExternalProgressSyncEvent(
                     bookID: entry.bookID,
                     isLocal: false,
-                    chapterIndex: index,
-                    chapterTitle: chapterTitle,
-                    textOffset: nativeOffset,
-                    chapterURL: chapterURL
+                    chapterIndex: entry.locator?.chapterIndex ?? index,
+                    chapterTitle: entry.chapterTitle,
+                    textOffset: entry.locator?.textOffset ?? nativeOffset,
+                    chapterURL: resolvedChapterURL,
+                    sourceID: resolvedSourceID,
+                    catalogVersion: catalogVersion
                 )
             )
             return SavedProgress(revision: Self.revision(entry), updatedAt: entry.updatedAt)

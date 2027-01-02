@@ -573,6 +573,10 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             guard changed > 0 else {
                 return .skippedStale(current: existingEntry ?? entry)
             }
+            if entry.bookID.contains("\n") || entry.bookID.contains("\r")
+                || entry.chapterURL.contains("\n") || entry.chapterURL.contains("\r") {
+                try db.clearMigration(ReadingDataSanitizeMigrationIDs.progressSanitize)
+            }
             let wasInShelf = existingEntry?.isInBookshelf ?? false
             if entry.isInBookshelf, !wasInShelf,
                let groupID = fallbackGroupID?.trimmingCharacters(in: .whitespacesAndNewlines),

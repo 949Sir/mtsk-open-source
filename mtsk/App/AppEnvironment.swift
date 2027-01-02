@@ -23,6 +23,29 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
     let textOffset: Int
 
     var chapterURL: String = ""
+    /// 在线书已提交的书源 ID 与目录版本指纹（本地书为 `nil`）。
+    var sourceID: String? = nil
+    var catalogVersion: String? = nil
+
+    init(
+        bookID: String,
+        isLocal: Bool,
+        chapterIndex: Int,
+        chapterTitle: String,
+        textOffset: Int,
+        chapterURL: String = "",
+        sourceID: String? = nil,
+        catalogVersion: String? = nil
+    ) {
+        self.bookID = bookID
+        self.isLocal = isLocal
+        self.chapterIndex = chapterIndex
+        self.chapterTitle = chapterTitle
+        self.textOffset = textOffset
+        self.chapterURL = chapterURL
+        self.sourceID = Self.normalizedOptional(sourceID)
+        self.catalogVersion = Self.normalizedOptional(catalogVersion)
+    }
 
     func resolveChapter(in chapters: [ChapterItem]) -> ChapterItem? {
         if !chapterURL.isEmpty {
@@ -44,20 +67,32 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
     private static let chapterIndexKey = "chapterIndex"
     private static let chapterTitleKey = "chapterTitle"
     private static let chapterURLKey = "chapterURL"
+    private static let sourceIDKey = "sourceID"
+    private static let catalogVersionKey = "catalogVersion"
     private static let textOffsetKey = "textOffset"
 
+    private static func normalizedOptional(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     static func post(_ event: LANExternalProgressSyncEvent, center: NotificationCenter = .default) {
+        var userInfo: [AnyHashable: Any] = [
+            bookIDKey: event.bookID,
+            isLocalKey: event.isLocal,
+            chapterIndexKey: event.chapterIndex,
+            chapterTitleKey: event.chapterTitle,
+            chapterURLKey: event.chapterURL,
+            textOffsetKey: event.textOffset
+        ]
+        if let sourceID = event.sourceID { userInfo[sourceIDKey] = sourceID }
+        if let catalogVersion = event.catalogVersion { userInfo[catalogVersionKey] = catalogVersion }
         center.post(
             name: .lanReadingProgressDidSync,
             object: event.bookID,
-            userInfo: [
-                bookIDKey: event.bookID,
-                isLocalKey: event.isLocal,
-                chapterIndexKey: event.chapterIndex,
-                chapterTitleKey: event.chapterTitle,
-                chapterURLKey: event.chapterURL,
-                textOffsetKey: event.textOffset
-            ]
+            userInfo: userInfo
         )
     }
 
@@ -76,8 +111,447 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
             chapterIndex: chapterIndex,
             chapterTitle: userInfo[chapterTitleKey] as? String ?? "",
             textOffset: max(0, textOffset),
-            chapterURL: userInfo[chapterURLKey] as? String ?? ""
+            chapterURL: userInfo[chapterURLKey] as? String ?? "",
+            sourceID: userInfo[sourceIDKey] as? String,
+            catalogVersion: userInfo[catalogVersionKey] as? String
         )
+    }
+}
+
+/// 跨端实时进度同步任务协调器（在线与本地阅读器共用）：
+/// 统一接管事件接入、待落盘旧进度取消、近当前位置判定、单调递增 `generation` 与独立 `token` 保护，
+/// 避免近当前位置事件绕过代次递增让在途旧任务落页，也避免已取消旧任务从暂停点恢复退出时清空新任务锁或覆写临时状态。
+@MainActor
+final class LANExternalSyncCoordinator {
+    static let nearCurrentOffsetTolerance = 16
+
+    struct TaskContext {
+        let isCurrent: @MainActor () -> Bool
+        /// 标记当前同步任务已提交临时目录、章节或渲染状态变更，
+        /// 强制后续近当前位置事件走完整确认路径而不能直接免导航跳过。
+        let markTransientStateCommitted: @MainActor () -> Void
+        /// 标记当前最新同步事件已将界面/目录状态确认到位，清除未确认的临时状态标记。
+        let markStateConfirmed: @MainActor () -> Void
+    }
+
+    enum IntakeAction: Equatable {
+        case skipNavigation
+        case notifyOnly
+        case scheduleNavigation
+    }
+
+    private(set) var generation: UInt64 = 0
+    private var activeToken: UUID?
+    private var activeTask: Task<Void, Never>?
+    private(set) var hasUnconfirmedTransientState = false
+
+    var isApplyingExternalSync: Bool { activeToken != nil }
+    var canPersistLocalProgress: Bool { !isApplyingExternalSync }
+
+    @discardableResult
+    func schedule(
+        _ operation: @escaping @MainActor (_ isCurrent: @escaping @MainActor () -> Bool) async -> Void
+    ) -> UUID {
+        scheduleWithContext { context in
+            await operation(context.isCurrent)
+        }
+    }
+
+    @discardableResult
+    func scheduleWithContext(
+        _ operation: @escaping @MainActor (TaskContext) async -> Void
+    ) -> UUID {
+        activeTask?.cancel()
+        generation &+= 1
+        let expectedGeneration = generation
+        let token = UUID()
+        activeToken = token
+        let isCurrent: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled
+                && self.generation == expectedGeneration
+                && self.activeToken == token
+        }
+        let markTransientStateCommitted: @MainActor () -> Void = { [weak self] in
+            self?.hasUnconfirmedTransientState = true
+        }
+        let markStateConfirmed: @MainActor () -> Void = { [weak self] in
+            guard let self, isCurrent() else { return }
+            self.hasUnconfirmedTransientState = false
+        }
+        let context = TaskContext(
+            isCurrent: isCurrent,
+            markTransientStateCommitted: markTransientStateCommitted,
+            markStateConfirmed: markStateConfirmed
+        )
+        activeTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.activeToken == token {
+                    self.activeToken = nil
+                    self.activeTask = nil
+                }
+            }
+            guard isCurrent() else { return }
+            await operation(context)
+        }
+        return token
+    }
+
+    @discardableResult
+    func handleOnlineEvent(
+        event: LANExternalProgressSyncEvent,
+        currentChapter: @escaping @MainActor () -> ChapterItem,
+        chapters: @escaping @MainActor () -> [ChapterItem],
+        currentTextOffset: () -> Int,
+        isCurrentPageSettledOnCurrentChapter: () -> Bool,
+        isBlockedByLocalMode: Bool,
+        cancelPendingLocalSaves: () -> Void,
+        prepareForNavigation: @escaping @MainActor () -> Void,
+        refreshCatalog: @escaping @MainActor (
+            _ preferredURL: String?,
+            _ preferredTitle: String?,
+            _ onCatalogCommitted: @escaping @MainActor () -> Void
+        ) async -> Bool,
+        jumpToChapter: @escaping @MainActor (_ chapter: ChapterItem) async -> Bool,
+        applyOffsetOnCurrentChapter: @escaping @MainActor (
+            _ textOffset: Int,
+            _ isCurrent: @escaping @MainActor () -> Bool,
+            _ markTransientStateCommitted: @escaping @MainActor () -> Void
+        ) async -> Bool,
+        isReaderStillActive: @escaping @MainActor () -> Bool,
+        onNotifyOnly: @escaping @MainActor (_ summary: String) -> Void,
+        onJumpFailed: @escaping @MainActor (_ summary: String) -> Void,
+        onSynced: @escaping @MainActor (_ summary: String) -> Void
+    ) -> IntakeAction {
+        // 任何有效新同步事件必先取消待落盘旧进度，避免近当前位置或并发跳转期间覆盖远端细微偏移。
+        cancelPendingLocalSaves()
+        let summary = event.displayChapterTitle
+        let initialResolution = LANOnlineChapterSyncResolver.resolve(
+            event: event,
+            currentChapter: currentChapter(),
+            chapters: chapters()
+        )
+
+        if case .sourceMismatch = initialResolution {
+            invalidateActiveTaskOnly()
+            onNotifyOnly(summary)
+            return .notifyOnly
+        }
+        if case .ambiguousIdentity = initialResolution {
+            invalidateActiveTaskOnly()
+            onNotifyOnly(summary)
+            return .notifyOnly
+        }
+
+        // 仅当当前页稳定停留在目标章容差内、且前序同步未提交过未确认临时目录/渲染状态时才免导航跳过；
+        // 跳过前仍须先递增代次并取消旧同步任务，阻止在途旧任务释放后落页。
+        let isCleanNearCurrent: Bool
+        if case .sameChapter = initialResolution,
+           isCurrentPageSettledOnCurrentChapter(),
+           abs(currentTextOffset() - event.textOffset) <= Self.nearCurrentOffsetTolerance {
+            isCleanNearCurrent = true
+        } else {
+            isCleanNearCurrent = false
+        }
+        if isCleanNearCurrent && !hasUnconfirmedTransientState {
+            invalidateActiveTaskOnly()
+            return .skipNavigation
+        }
+
+        if isBlockedByLocalMode {
+            invalidateActiveTaskOnly()
+            onNotifyOnly(summary)
+            return .notifyOnly
+        }
+
+        scheduleWithContext { context in
+            prepareForNavigation()
+
+            var resolution = LANOnlineChapterSyncResolver.resolve(
+                event: event,
+                currentChapter: currentChapter(),
+                chapters: chapters()
+            )
+            if case .needsCatalogRefresh = resolution {
+                let preferredURL = event.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                _ = await refreshCatalog(
+                    preferredURL.isEmpty ? nil : preferredURL,
+                    event.chapterTitle,
+                    context.markTransientStateCommitted
+                )
+                guard context.isCurrent(), isReaderStillActive() else { return }
+                resolution = LANOnlineChapterSyncResolver.resolve(
+                    event: event,
+                    currentChapter: currentChapter(),
+                    chapters: chapters()
+                )
+            }
+
+            switch resolution {
+            case .sameChapter:
+                break
+            case .jumpToChapter(let chapter):
+                let opened = await jumpToChapter(chapter)
+                guard context.isCurrent(), isReaderStillActive() else { return }
+                let landed = currentChapter()
+                let currentChapters = chapters()
+                let sameIDCount = currentChapters.filter { !$0.isVolume && $0.id == chapter.id }.count
+                let urlUnique = currentChapters.filter {
+                    !$0.isVolume
+                        && (landed.sourceID.isEmpty || $0.sourceID.isEmpty || $0.sourceID == landed.sourceID)
+                        && chapterURLMatches($0.url, chapter.url)
+                }.count == 1
+                let landedMatchesTarget: Bool
+                if sameIDCount > 1 {
+                    // 底层 ChapterItem.id 不唯一时，ReaderStore 无法安全区分同 id 目录项，绝不误判落页成功。
+                    landedMatchesTarget = false
+                } else if urlUnique {
+                    landedMatchesTarget = landed.id == chapter.id || chapterURLMatches(landed.url, chapter.url)
+                } else {
+                    landedMatchesTarget = landed.id == chapter.id
+                        && landed.index == chapter.index
+                        && normalizedBookMatchText(landed.title) == normalizedBookMatchText(chapter.title)
+                }
+                guard opened, landedMatchesTarget else {
+                    onJumpFailed(summary)
+                    return
+                }
+                context.markTransientStateCommitted()
+            case .needsCatalogRefresh, .sourceMismatch, .ambiguousIdentity:
+                // 目录版本不一致、重复 URL 无法消歧或底层 ChapterItem.id 重复无法唯一寻址：
+                // 仅提示，不跳章、不报告成功、不反写错误进度。
+                onNotifyOnly(summary)
+                return
+            }
+
+            guard context.isCurrent(), isReaderStillActive() else { return }
+            let applied = await applyOffsetOnCurrentChapter(
+                event.textOffset,
+                context.isCurrent,
+                context.markTransientStateCommitted
+            )
+            guard applied, context.isCurrent(), isReaderStillActive() else { return }
+            context.markStateConfirmed()
+            onSynced(summary)
+        }
+        return .scheduleNavigation
+    }
+
+    @discardableResult
+    func handleLocalEvent(
+        event: LANExternalProgressSyncEvent,
+        currentChapterIndex: () -> Int,
+        currentTextOffset: () -> Int?,
+        isCurrentChapterSettled: () -> Bool,
+        isBlockedByLocalMode: Bool,
+        cancelPendingLocalSaves: () -> Void,
+        prepareForNavigation: @escaping @MainActor () -> Void,
+        prepareChapter: @escaping @MainActor (
+            _ chapterIndex: Int,
+            _ onTransientStateCommitted: @escaping @MainActor () -> Void
+        ) async -> Bool,
+        applyChapterAndOffset: @escaping @MainActor (
+            _ chapterIndex: Int,
+            _ textOffset: Int,
+            _ markTransientStateCommitted: @escaping @MainActor () -> Void
+        ) -> Void,
+        isReaderStillActive: @escaping @MainActor () -> Bool,
+        onNotifyOnly: @escaping @MainActor (_ summary: String) -> Void,
+        onJumpFailed: @escaping @MainActor (_ summary: String) -> Void,
+        onSynced: @escaping @MainActor (_ summary: String) -> Void
+    ) -> IntakeAction {
+        // 任何有效新同步事件必先取消待落盘旧进度，避免近当前位置或并发跳转期间覆盖远端细微偏移。
+        cancelPendingLocalSaves()
+        let summary = event.displayChapterTitle
+
+        let isCleanNearCurrent: Bool
+        if currentChapterIndex() == event.chapterIndex,
+           let offset = currentTextOffset(),
+           abs(offset - event.textOffset) <= Self.nearCurrentOffsetTolerance,
+           isCurrentChapterSettled() {
+            isCleanNearCurrent = true
+        } else {
+            isCleanNearCurrent = false
+        }
+
+        if isCleanNearCurrent && !hasUnconfirmedTransientState {
+            invalidateActiveTaskOnly()
+            return .skipNavigation
+        }
+
+        if isBlockedByLocalMode {
+            invalidateActiveTaskOnly()
+            onNotifyOnly(summary)
+            return .notifyOnly
+        }
+
+        scheduleWithContext { context in
+            prepareForNavigation()
+            let ready = await prepareChapter(event.chapterIndex, context.markTransientStateCommitted)
+            guard context.isCurrent(), isReaderStillActive() else { return }
+            guard ready else {
+                onJumpFailed(summary)
+                return
+            }
+            applyChapterAndOffset(event.chapterIndex, event.textOffset, context.markTransientStateCommitted)
+            guard context.isCurrent(), isReaderStillActive() else { return }
+            context.markStateConfirmed()
+            onSynced(summary)
+        }
+        return .scheduleNavigation
+    }
+
+    func cancelAll() {
+        invalidateActiveTaskOnly()
+        hasUnconfirmedTransientState = false
+    }
+
+    private func invalidateActiveTaskOnly() {
+        generation &+= 1
+        activeToken = nil
+        activeTask?.cancel()
+        activeTask = nil
+    }
+}
+
+/// 在线阅读器跨端同步的稳定章节身份与目录版本解析器：
+/// 复用 `LANOnlineReading.catalogRevision` 校验目录版本，优先按 `(sourceID, chapterURL)` 唯一匹配，
+/// 防止两端目录增删、重排或同源重复/归一化同 URL 时按漂移下标错跳或误判同章。
+enum LANOnlineChapterSyncResolver {
+    enum Resolution: Equatable {
+        case sameChapter(ChapterItem)
+        case jumpToChapter(ChapterItem)
+        case needsCatalogRefresh
+        case sourceMismatch
+        /// 同源目录存在完全相同的 `ChapterItem.id`（`sourceID`/`bookUrl`/`url` 全同），
+        /// 底层 `ReaderStore` 无法按 `id` 安全切换或寻址该目录项，必须拒绝跳转并仅提示。
+        case ambiguousIdentity
+    }
+
+    nonisolated static func catalogVersion(for chapters: [ChapterItem]) -> String {
+        LANOnlineReading.catalogRevision(LANOnlineReading.visibleChapters(from: chapters))
+    }
+
+    static func resolve(
+        event: LANExternalProgressSyncEvent,
+        currentChapter: ChapterItem,
+        chapters: [ChapterItem]
+    ) -> Resolution {
+        if let eventSourceID = event.sourceID,
+           !currentChapter.sourceID.isEmpty,
+           eventSourceID != currentChapter.sourceID {
+            return .sourceMismatch
+        }
+
+        let hasUniqueAddressableID: (ChapterItem) -> Bool = { target in
+            chapters.filter { !$0.isVolume && $0.id == target.id }.count == 1
+        }
+        let unaddressableResolution: () -> Resolution = {
+            if let eventVersion = event.catalogVersion,
+               eventVersion == catalogVersion(for: chapters) {
+                return .ambiguousIdentity
+            }
+            return .needsCatalogRefresh
+        }
+
+        let trimmedURL = event.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty {
+            let sourceMatches: (ChapterItem) -> Bool = { chapter in
+                guard let eventSourceID = event.sourceID, !chapter.sourceID.isEmpty else { return true }
+                return chapter.sourceID == eventSourceID
+            }
+            let isSameDisambiguatedChapter: (ChapterItem) -> Bool = { candidate in
+                candidate.id == currentChapter.id
+                    && candidate.index == currentChapter.index
+                    && normalizedBookMatchText(candidate.title) == normalizedBookMatchText(currentChapter.title)
+            }
+            let candidates = chapters.filter {
+                !$0.isVolume && sourceMatches($0) && chapterURLMatches($0.url, trimmedURL)
+            }
+            if candidates.count == 1, let matched = candidates.first {
+                guard hasUniqueAddressableID(matched) else {
+                    return unaddressableResolution()
+                }
+                // 先确认 URL 在同源目录中唯一，再允许命中当前章 URL 快路径
+                // （兼容旧快照缺少 bookUrl 或仅规范化差异导致的 id 不同）。
+                if matched.id == currentChapter.id {
+                    return .sameChapter(currentChapter)
+                }
+                let normalizedMatchedTitle = normalizedBookMatchText(matched.title)
+                let normalizedCurrentTitle = normalizedBookMatchText(currentChapter.title)
+                let titlesCompatible = normalizedMatchedTitle.isEmpty
+                    || normalizedCurrentTitle.isEmpty
+                    || normalizedMatchedTitle == normalizedCurrentTitle
+                if sourceMatches(currentChapter),
+                   chapterURLMatches(currentChapter.url, trimmedURL),
+                   titlesCompatible {
+                    return .sameChapter(currentChapter)
+                }
+                return .jumpToChapter(matched)
+            }
+            if candidates.count > 1 {
+                // 同源目录出现重复或归一化后相同的 URL：禁止走当前章 URL 快路径，必须经 title 或目录版本消歧；
+                // 若消歧目标在当前目录内仍共享重复 `ChapterItem.id`，底层 ReaderStore 无法安全寻址，拒绝跳转。
+                let normalizedEventTitle = normalizedBookMatchText(event.chapterTitle)
+                let titleMatches = normalizedEventTitle.isEmpty
+                    ? []
+                    : candidates.filter { normalizedBookMatchText($0.title) == normalizedEventTitle }
+                if titleMatches.count == 1, let matched = titleMatches.first {
+                    guard hasUniqueAddressableID(matched) else {
+                        return unaddressableResolution()
+                    }
+                    return isSameDisambiguatedChapter(matched)
+                        ? .sameChapter(currentChapter)
+                        : .jumpToChapter(matched)
+                }
+                if let eventVersion = event.catalogVersion,
+                   eventVersion == catalogVersion(for: chapters) {
+                    let visible = LANOnlineReading.visibleChapters(from: chapters)
+                    if visible.indices.contains(event.chapterIndex) {
+                        let exact = visible[event.chapterIndex]
+                        let matchesCandidate = candidates.contains {
+                            $0.id == exact.id
+                                && $0.index == exact.index
+                                && normalizedBookMatchText($0.title) == normalizedBookMatchText(exact.title)
+                        }
+                        let normalizedExactTitle = normalizedBookMatchText(exact.title)
+                        let titleCompatible = normalizedEventTitle.isEmpty
+                            || normalizedExactTitle.isEmpty
+                            || normalizedEventTitle == normalizedExactTitle
+                        if matchesCandidate && titleCompatible {
+                            guard hasUniqueAddressableID(exact) else {
+                                return .ambiguousIdentity
+                            }
+                            return isSameDisambiguatedChapter(exact)
+                                ? .sameChapter(currentChapter)
+                                : .jumpToChapter(exact)
+                        }
+                    }
+                }
+                return .needsCatalogRefresh
+            }
+            return .needsCatalogRefresh
+        }
+
+        // 兼容未携带 chapterURL 的旧事件：若携带了目录版本且与本机不一致，不得盲信下标。
+        if let eventVersion = event.catalogVersion,
+           eventVersion != catalogVersion(for: chapters) {
+            return .needsCatalogRefresh
+        }
+        guard let indexed = event.resolveChapter(in: chapters) else {
+            return .needsCatalogRefresh
+        }
+        let normalizedEventTitle = normalizedBookMatchText(event.chapterTitle)
+        let normalizedIndexedTitle = normalizedBookMatchText(indexed.title)
+        if !normalizedEventTitle.isEmpty,
+           !normalizedIndexedTitle.isEmpty,
+           normalizedEventTitle != normalizedIndexedTitle {
+            return .needsCatalogRefresh
+        }
+        guard hasUniqueAddressableID(indexed) else {
+            return unaddressableResolution()
+        }
+        return indexed.id == currentChapter.id ? .sameChapter(currentChapter) : .jumpToChapter(indexed)
     }
 }
 

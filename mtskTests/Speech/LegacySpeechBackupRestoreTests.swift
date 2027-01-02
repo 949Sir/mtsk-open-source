@@ -324,4 +324,152 @@ struct LegacySpeechBackupRestoreTests {
         session.reloadPlaybackRateFromDefaults()
         #expect(session.playbackRate == 1.0)
     }
+
+    @Test func legacySpeechPitchImportUndoPreservesExistingV2SystemPitchAcrossRelaunch() throws {
+        let temp = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "v2-tts-pitch-undo-preserve"))
+        defer { temp.cleanup() }
+        let credentials = TTSRefactorFixtures.InMemoryCredentialStore()
+        let consent = CloudTTSConsentStore(defaults: temp.defaults)
+
+        let store = TTSProfileStore(
+            defaults: temp.defaults,
+            premiumGateProvider: { nil },
+            secureStore: credentials,
+            consentStore: consent,
+            officialServiceConfiguredProvider: { false }
+        )
+
+        // 先通过新版 saveProfile 保存系统语音 pitch=1.25（旧键 tr_speechPitch 保持缺失）。
+        var systemProfile = try #require(store.profiles.first(where: { $0.kind == .system }))
+        systemProfile.synthesisOptions.pitch = 1.25
+        store.saveProfile(systemProfile)
+        #expect(temp.defaults.object(forKey: "tr_speechPitch") == nil)
+        #expect(store.profiles.first(where: { $0.kind == .system })?.synthesisOptions.pitch == 1.25)
+
+        // 导入仅含 tr_speechPitch=1.5 的旧包，系统音调被更新为 1.5。
+        let legacyPitchPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "tr_speechPitch", value: .double(1.5))
+        ])
+        let applied = try ConfigTransferService.apply(legacyPitchPackage, to: temp.defaults)
+        #expect(applied.writtenCount == 1)
+        #expect(ConfigTransferService.visibleUndoCount(applied.undoSnapshot) == 1)
+        #expect(store.profiles.first(where: { $0.kind == .system })?.synthesisOptions.pitch == 1.5)
+
+        // 撤销后：旧键恢复缺失、内部快照键绝不落入 UserDefaults，且存活与磁盘系统音调都精确恢复为 1.25（而非 nil）。
+        ConfigTransferService.revert(undoSnapshot: applied.undoSnapshot, in: temp.defaults)
+        #expect(temp.defaults.object(forKey: "tr_speechPitch") == nil)
+        #expect(temp.defaults.object(forKey: ConfigTransferService.legacySystemPitchUndoSnapshotKey) == nil)
+        #expect(store.profiles.first(where: { $0.kind == .system })?.synthesisOptions.pitch == 1.25)
+
+        // 模拟重启：新建 TTSProfileStore 后系统音调仍为 1.25。
+        let relaunchedStore = TTSProfileStore(
+            defaults: temp.defaults,
+            premiumGateProvider: { nil },
+            secureStore: credentials,
+            consentStore: consent,
+            officialServiceConfiguredProvider: { false }
+        )
+        #expect(relaunchedStore.profiles.first(where: { $0.kind == .system })?.synthesisOptions.pitch == 1.25)
+    }
+
+    @Test func mixedPackageEqualV2PlaybackRateTakesPrecedenceAndProtectsUnselectedRateAcrossUndoAndRelaunch() throws {
+        let temp = try #require(TTSRefactorFixtures.TemporaryUserDefaults(prefix: "v2-tts-mixed-equal-rate"))
+        defer { temp.cleanup() }
+        let cache = TTSRefactorFixtures.makeTemporaryAudioCache()
+        defer { cache.cleanup() }
+        let credentials = TTSRefactorFixtures.InMemoryCredentialStore()
+        let consent = CloudTTSConsentStore(defaults: temp.defaults)
+        let quota = TTSRefactorFixtures.makeQuotaStore(defaults: temp.defaults, secureStore: credentials)
+
+        // 本机显式保存 1.0×，旧键 tr_speechRate 缺失。
+        temp.defaults.set(Float(1.0), forKey: "com.mtsk.readaloud.playback_rate")
+
+        let store = TTSProfileStore(
+            defaults: temp.defaults,
+            premiumGateProvider: { nil },
+            secureStore: credentials,
+            consentStore: consent,
+            officialServiceConfiguredProvider: { false }
+        )
+        let makeSession: (TTSProfileStore) -> ReadAloudSessionStore = { boundStore in
+            ReadAloudSessionStore(
+                playbackController: RecordingPlaybackController(),
+                playbackOwnership: PlaybackOwnership(notificationCenter: NotificationCenter()),
+                audioCache: cache.cache,
+                quotaStore: quota,
+                premiumGateProvider: { nil },
+                directorFeatureFlagProvider: { .disabled },
+                providerFactory: { _ in ControlledTTSProvider() },
+                officialServiceConfiguredProvider: { false },
+                profilesProvider: { [weak boundStore] in boundStore?.profiles ?? [.defaultSystem] },
+                secureStore: credentials,
+                consentStore: consent,
+                activeProfileProvider: { [weak boundStore] in boundStore?.activeProfile ?? .defaultSystem },
+                enablePrefetchProvider: { [weak boundStore] in boundStore?.enablePrefetch ?? true },
+                selectGlobalProfileHandler: { [weak boundStore] in boundStore?.selectProfile($0, publishSessionSync: false) },
+                userDefaults: temp.defaults
+            )
+        }
+        let session = makeSession(store)
+        defer { session.stop() }
+        #expect(session.playbackRate == 1.0)
+
+        // 1) 同值新旧混合包（均勾选）：playback_rate=1.0 与本机等值跳过，但仍必须压过 tr_speechRate=0.60。
+        let equalMixedPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "com.mtsk.readaloud.playback_rate", value: .double(1.0)),
+            ConfigTransferEntry(switchKey: "tr_speechRate", value: .double(0.60))
+        ])
+        let equalApplied = try ConfigTransferService.apply(equalMixedPackage, to: temp.defaults)
+        #expect(equalApplied.writtenCount == 1)
+        #expect(equalApplied.skippedCount == 1)
+        #expect(temp.defaults.float(forKey: "com.mtsk.readaloud.playback_rate") == 1.0)
+        #expect(session.playbackRate == 1.0)
+        #expect(temp.defaults.double(forKey: "tr_speechRate") == 0.60)
+
+        // 撤销同值混合包：旧键恢复缺失，本机显式 1.0× 保持不变。
+        ConfigTransferService.revert(undoSnapshot: equalApplied.undoSnapshot, in: temp.defaults)
+        #expect(temp.defaults.object(forKey: "tr_speechRate") == nil)
+        #expect(temp.defaults.float(forKey: "com.mtsk.readaloud.playback_rate") == 1.0)
+        #expect(session.playbackRate == 1.0)
+
+        // 2) 混合包中用户取消勾选新版 playback_rate（仅勾选 tr_speechRate）：未勾选的新版倍速不得被旧键侧写覆盖。
+        let unselectedV2MixedPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "com.mtsk.readaloud.playback_rate", value: .double(1.75)),
+            ConfigTransferEntry(switchKey: "tr_speechRate", value: .double(0.60))
+        ])
+        let partialApplied = try ConfigTransferService.apply(
+            unselectedV2MixedPackage,
+            to: temp.defaults,
+            selectedKeys: ["tr_speechRate"]
+        )
+        #expect(partialApplied.writtenCount == 1)
+        #expect(temp.defaults.float(forKey: "com.mtsk.readaloud.playback_rate") == 1.0)
+        #expect(session.playbackRate == 1.0)
+        ConfigTransferService.revert(undoSnapshot: partialApplied.undoSnapshot, in: temp.defaults)
+        #expect(temp.defaults.object(forKey: "tr_speechRate") == nil)
+        #expect(temp.defaults.float(forKey: "com.mtsk.readaloud.playback_rate") == 1.0)
+        #expect(session.playbackRate == 1.0)
+
+        // 3) 若导入前已存在旧 tr_speechRate=0.50 且显式新版为 1.0×，撤销同值混合包时恢复旧键也不得覆盖本机 1.0×。
+        temp.defaults.set(0.50, forKey: "tr_speechRate")
+        let priorLegacyApplied = try ConfigTransferService.apply(equalMixedPackage, to: temp.defaults)
+        #expect(session.playbackRate == 1.0)
+        ConfigTransferService.revert(undoSnapshot: priorLegacyApplied.undoSnapshot, in: temp.defaults)
+        #expect(temp.defaults.double(forKey: "tr_speechRate") == 0.50)
+        #expect(temp.defaults.float(forKey: "com.mtsk.readaloud.playback_rate") == 1.0)
+        #expect(session.playbackRate == 1.0)
+
+        // 模拟重启：新建 store 与 session 均保持显式 1.0×。
+        let relaunchedStore = TTSProfileStore(
+            defaults: temp.defaults,
+            premiumGateProvider: { nil },
+            secureStore: credentials,
+            consentStore: consent,
+            officialServiceConfiguredProvider: { false }
+        )
+        let relaunchedSession = makeSession(relaunchedStore)
+        defer { relaunchedSession.stop() }
+        #expect(temp.defaults.float(forKey: "com.mtsk.readaloud.playback_rate") == 1.0)
+        #expect(relaunchedSession.playbackRate == 1.0)
+    }
 }

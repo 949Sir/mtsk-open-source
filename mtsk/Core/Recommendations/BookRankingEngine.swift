@@ -836,7 +836,7 @@ enum BookRankingEngine {
         if !sourceCredScores.isEmpty {
             let leftCred = sourceCredScores[lhs.sourceID].flatMap { $0.isFinite ? $0 : nil } ?? SourceIntelligenceScorer.coldStartBaseline
             let rightCred = sourceCredScores[rhs.sourceID].flatMap { $0.isFinite ? $0 : nil } ?? SourceIntelligenceScorer.coldStartBaseline
-            if abs(leftCred - rightCred) > 0.1 { return leftCred > rightCred }
+            if leftCred != rightCred { return leftCred > rightCred }
         }
         if lhs.weight != rhs.weight { return lhs.weight > rhs.weight }
         return lhs.originCount > rhs.originCount

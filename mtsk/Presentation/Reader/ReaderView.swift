@@ -323,10 +323,10 @@ private struct ReaderScreen: View {
     @AppStorage(ReaderTimedKeepScreenOn.storageKey) private var keepScreenOnMinutes = 0
     @AppStorage(ReaderBottomMenuConfiguration.storageKey) private var bottomMenuConfiguration = ""
     @State private var sourceSwitchTask: Task<Void, Never>?
-    @State private var sourceSearchLaunchTask: Task<Void, Never>?
+    @State private var sourceSearchLaunchCoordinator = AlternativeSourceSearchLaunchCoordinator()
     @State private var isPreparingSourceSwitchSearch = false
     @State private var sourceSwitchingSourceID: String?
-    @State private var lanSyncJumpTask: Task<Void, Never>?
+    @State private var lanSyncCoordinator = LANExternalSyncCoordinator()
     @State private var sourceSwitchCancellationMessage = "已取消换源"
     @State private var sourceToastScope: UUID?
     @State private var sourceToastScopeKey: String?
@@ -1192,18 +1192,18 @@ private struct ReaderScreen: View {
             pendingEdgeRecenter = nil
             sourceSwitchTask?.cancel()
             sourceSwitchTask = nil
-            sourceSearchLaunchTask?.cancel()
-            sourceSearchLaunchTask = nil
-            isPreparingSourceSwitchSearch = false
+            cancelSourceSwitchSearchLaunch(cancelRunningSearch: true)
             sourceSwitchingSourceID = nil
-            lanSyncJumpTask?.cancel()
-            lanSyncJumpTask = nil
+            let wasApplyingLANSync = lanSyncCoordinator.isApplyingExternalSync
+            lanSyncCoordinator.cancelAll()
             speechFollowTask?.cancel()
             speechFollowTask = nil
             speechFollowTargetChapterIndex = nil
             updateSourceToastScope(nil)
             // PR-D：全局听书不再随页面消失停止；终止权只属于用户主动关闭/播完/数据失效
-            flushVisibleProgressInBackground(reason: "disappear", notifyBookshelf: true)
+            if !wasApplyingLANSync {
+                flushVisibleProgressInBackground(reason: "disappear", notifyBookshelf: true)
+            }
             viewModel.stopAutoSave()
             brightnessController.deactivate()
             #if canImport(UIKit)
@@ -1373,7 +1373,7 @@ private struct ReaderScreen: View {
         }
         .readerOnChange(of: viewModel.retiredByExternalSourceSwitch) { retired in
             guard retired else { return }
-            lanSyncJumpTask?.cancel()
+            lanSyncCoordinator.cancelAll()
             exitReader(reason: "lan-source-switch", emitHaptic: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: .lanReadingProgressDidSync)) { notification in
@@ -4035,30 +4035,22 @@ private struct ReaderScreen: View {
                 get: { relaxSourceAuthorMatch },
                 set: { newValue in
                     relaxSourceAuthorMatch = newValue
-                    Task { await viewModel.loadAlternativeSources(forceRefresh: true) }
+                    scheduleSourceSwitchSearch(forceRefresh: true)
                 }
             ),
             onStopSearch: {
-                sourceSearchLaunchTask?.cancel()
-                sourceSearchLaunchTask = nil
-                isPreparingSourceSwitchSearch = false
-                viewModel.cancelAlternativeSourceSearch()
+                cancelSourceSwitchSearchLaunch(cancelRunningSearch: true)
             },
             onCancelSwitch: {
                 sourceSwitchCancellationMessage = "已取消换源"
                 sourceSwitchTask?.cancel()
             },
             onReload: {
-                sourceSearchLaunchTask?.cancel()
-                sourceSearchLaunchTask = nil
-                isPreparingSourceSwitchSearch = false
-                Task {
-                    await viewModel.loadAlternativeSources(forceRefresh: true)
-                }
+                scheduleSourceSwitchSearch(forceRefresh: true)
             },
             onSelectSource: { source in
                 guard !viewModel.isSwitchingSource else { return }
-                viewModel.cancelAlternativeSourceSearch()
+                cancelSourceSwitchSearchLaunch(cancelRunningSearch: true)
                 sourceSwitchTask?.cancel()
                 sourceSwitchCancellationMessage = "已取消换源"
                 sourceSwitchingSourceID = source.id
@@ -4107,11 +4099,12 @@ private struct ReaderScreen: View {
                     dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in Task { await showToast(message) } },
                     onCompleted: {
+                        guard activePanel == .sourceSwitch else { return }
                         if !viewModel.isLoadingSources,
                            viewModel.unmatchedAlternativeSources.contains(where: { $0.sourceID == sourceID }) {
                             await viewModel.retryUnmatchedAlternativeSource(sourceID: sourceID)
                         } else {
-                            await viewModel.loadAlternativeSources(forceRefresh: true)
+                            scheduleSourceSwitchSearch(forceRefresh: true)
                         }
                     }
                 )
@@ -4126,11 +4119,12 @@ private struct ReaderScreen: View {
                         try await viewModel.disableAlternativeSource(sourceID: sourceID)
                     },
                     onCompleted: {
+                        guard activePanel == .sourceSwitch else { return }
                         if !viewModel.isLoadingSources,
                            viewModel.unmatchedAlternativeSources.contains(where: { $0.sourceID == sourceID }) {
                             await viewModel.retryUnmatchedAlternativeSource(sourceID: sourceID)
                         } else {
-                            await viewModel.loadAlternativeSources(forceRefresh: true)
+                            scheduleSourceSwitchSearch(forceRefresh: true)
                         }
                     }
                 )
@@ -4156,6 +4150,27 @@ private struct ReaderScreen: View {
             }
         )
         .onDisappear {
+            cancelSourceSwitchSearchLaunch(cancelRunningSearch: true)
+        }
+    }
+
+    private func scheduleSourceSwitchSearch(
+        forceRefresh: Bool,
+        delayNanoseconds: UInt64 = 0
+    ) {
+        sourceSearchLaunchCoordinator.schedule(
+            delayNanoseconds: delayNanoseconds,
+            isPanelStillOpen: { activePanel == .sourceSwitch },
+            onPreparingChanged: { isPreparingSourceSwitchSearch = $0 },
+            operation: {
+                await viewModel.loadAlternativeSources(forceRefresh: forceRefresh)
+            }
+        )
+    }
+
+    private func cancelSourceSwitchSearchLaunch(cancelRunningSearch: Bool) {
+        sourceSearchLaunchCoordinator.cancelPending { isPreparingSourceSwitchSearch = $0 }
+        if cancelRunningSearch {
             viewModel.cancelAlternativeSourceSearch()
         }
     }
@@ -4535,52 +4550,77 @@ private struct ReaderScreen: View {
               !didRequestReaderExit else {
             return
         }
-        let targetChapter = event.resolveChapter(in: viewModel.chapters)
-        let isSameChapter = targetChapter?.id == viewModel.currentChapter.id
-        if isSameChapter, abs(currentPageLocation.textOffset - event.textOffset) <= 16 {
-            return
-        }
-        // 丢弃本机内存尚未落盘的旧章/旧页确认快照，避免中途退出或切后台反写覆盖电纸书新进度。
-        viewModel.cancelPendingDebouncedProgressSave()
-        scrollRuntime.progressCommitGate.resetForChapterSwitch()
-        let summary = event.displayChapterTitle
-        if readerSpeechPosition != nil || viewModel.isSwitchingSource {
-            Task { @MainActor in
-                await showToast("电纸书已同步进度：\(summary)")
-            }
-            return
-        }
-        lanSyncJumpTask?.cancel()
         let bookID = viewModel.bookID
-        lanSyncJumpTask = Task { @MainActor in
-            defer { lanSyncJumpTask = nil }
-            autoReadSession.pause()
-            slideLoad.pending = nil
-            pendingJumpToLastPage = false
-
-            if !isSameChapter {
-                guard let chapter = targetChapter else {
+        _ = lanSyncCoordinator.handleOnlineEvent(
+            event: event,
+            currentChapter: { viewModel.currentChapter },
+            chapters: { viewModel.chapters },
+            currentTextOffset: { currentPageLocation.textOffset },
+            isCurrentPageSettledOnCurrentChapter: {
+                guard !viewModel.isSwitchingSource,
+                      currentPageLocationChapterID == viewModel.currentChapter.id,
+                      textNavigation.pending == nil,
+                      pendingBookmarkJump == nil,
+                      activeCatalogJump == nil,
+                      let content = viewModel.content else {
+                    return false
+                }
+                return isDisplayedContentReady(for: content)
+            },
+            isBlockedByLocalMode: readerSpeechPosition != nil || viewModel.isSwitchingSource,
+            cancelPendingLocalSaves: {
+                // 丢弃本机内存尚未落盘的旧章/旧页确认快照，避免防抖、自动保存或中途退出/切后台反写覆盖电纸书新进度。
+                viewModel.discardConfirmedProgressForExternalSync()
+                scrollRuntime.progressCommitGate.resetForChapterSwitch()
+            },
+            prepareForNavigation: {
+                autoReadSession.pause()
+                slideLoad.pending = nil
+                pendingJumpToLastPage = false
+            },
+            refreshCatalog: { preferredURL, preferredTitle, onCatalogCommitted in
+                await viewModel.refreshCatalogForExternalSync(
+                    preferredChapterURL: preferredURL,
+                    preferredChapterTitle: preferredTitle,
+                    onCatalogCommitted: onCatalogCommitted
+                )
+            },
+            jumpToChapter: { chapter in
+                await viewModel.jumpToChapter(chapter)
+            },
+            applyOffsetOnCurrentChapter: { textOffset, isCurrent, markTransientStateCommitted in
+                guard let content = viewModel.content else { return false }
+                if !isDisplayedContentReady(for: content) {
+                    markTransientStateCommitted()
+                    await updateReaderDisplayText()
+                }
+                guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID,
+                      let latestContent = viewModel.content else { return false }
+                let text = displayedContent(from: latestContent)
+                let clamped = min(max(textOffset, 0), max(text.utf16.count - 1, 0))
+                markTransientStateCommitted()
+                seekVisibleChapter(to: clamped)
+                return true
+            },
+            isReaderStillActive: {
+                !didRequestReaderExit && viewModel.bookID == bookID
+            },
+            onNotifyOnly: { summary in
+                Task { @MainActor in
                     await showToast("电纸书已同步进度：\(summary)")
-                    return
                 }
-                let opened = await viewModel.jumpToChapter(chapter)
-                guard !Task.isCancelled, !didRequestReaderExit, viewModel.bookID == bookID else { return }
-                guard opened, viewModel.currentChapter.id == chapter.id else {
+            },
+            onJumpFailed: { summary in
+                Task { @MainActor in
                     await showToast("电纸书进度同步跳转失败，请手动切换至\(summary)")
-                    return
+                }
+            },
+            onSynced: { summary in
+                Task { @MainActor in
+                    await showToast("已同步电纸书进度：\(summary)")
                 }
             }
-            guard !Task.isCancelled, !didRequestReaderExit, viewModel.bookID == bookID,
-                  let content = viewModel.content else { return }
-            if !isDisplayedContentReady(for: content) {
-                await updateReaderDisplayText()
-            }
-            guard !Task.isCancelled, !didRequestReaderExit, viewModel.bookID == bookID else { return }
-            let text = displayedContent(from: content)
-            let clamped = min(max(event.textOffset, 0), max(text.utf16.count - 1, 0))
-            seekVisibleChapter(to: clamped)
-            await showToast("已同步电纸书进度：\(summary)")
-        }
+        )
     }
 
     private func jumpToSavedListeningPosition() {
@@ -4982,7 +5022,7 @@ private struct ReaderScreen: View {
             applyVisiblePageUIState(selection, confirmed: nil)
             return
         }
-        if pendingBookmarkJump != nil || textNavigation.pending != nil {
+        if pendingBookmarkJump != nil || textNavigation.pending != nil || lanSyncCoordinator.isApplyingExternalSync {
             applyVisiblePageUIState(selection, confirmed: nil)
             return
         }
@@ -5132,6 +5172,7 @@ private struct ReaderScreen: View {
         notifyBookshelf: Bool = false,
         protectInBackground: Bool = false
     ) {
+        guard !lanSyncCoordinator.isApplyingExternalSync else { return }
         guard let confirmed = scrollRuntime.progressCommitGate.selectionForFlush(), confirmed.bookID == viewModel.bookID else {
             return
         }
@@ -6164,12 +6205,7 @@ private struct ReaderScreen: View {
             closeCatalogToReading()
             return
         }
-        sourceSearchLaunchTask?.cancel()
-        sourceSearchLaunchTask = nil
-        isPreparingSourceSwitchSearch = false
-        if closingPanel == .sourceSwitch {
-            viewModel.cancelAlternativeSourceSearch()
-        }
+        cancelSourceSwitchSearchLaunch(cancelRunningSearch: closingPanel == .sourceSwitch)
         let animation = panelState.closingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
         var transition = 0
         withAnimation(animation) {
@@ -6194,9 +6230,8 @@ private struct ReaderScreen: View {
         let preservesJumpBackdrop = panel == .sourceSwitch && isSwitchingSourceFromCatalogJump
         if catalogJumpTitle != nil, !preservesJumpBackdrop { cancelCatalogJump() }
         if panel != .sourceSwitch {
-            sourceSearchLaunchTask?.cancel()
-            sourceSearchLaunchTask = nil
-            isPreparingSourceSwitchSearch = false
+            let wasSourceSwitchOpen = activePanel == .sourceSwitch || renderedPanel == .sourceSwitch
+            cancelSourceSwitchSearchLaunch(cancelRunningSearch: wasSourceSwitchOpen)
         }
         if panel == .catalog {
             pendingCatalogJumpSourceSwitch = nil
@@ -6217,20 +6252,11 @@ private struct ReaderScreen: View {
             isCatalogInteractiveDismissing = false
         }
         if panel == .sourceSwitch {
-            sourceSearchLaunchTask?.cancel()
-            isPreparingSourceSwitchSearch = true
-            sourceSearchLaunchTask = Task { @MainActor in
-                // 等换源面板进场动画基本落稳后再并发查询书源，避免飞行模式瞬间密集报错拖垮进场帧率。
-                if !reduceMotion {
-                    try? await Task.sleep(nanoseconds: 260_000_000)
-                }
-                guard !Task.isCancelled, activePanel == .sourceSwitch else {
-                    isPreparingSourceSwitchSearch = false
-                    return
-                }
-                isPreparingSourceSwitchSearch = false
-                await viewModel.loadAlternativeSources()
-            }
+            // 等换源面板进场动画基本落稳后再并发查询书源，避免飞行模式瞬间密集报错拖垮进场帧率。
+            scheduleSourceSwitchSearch(
+                forceRefresh: false,
+                delayNanoseconds: reduceMotion ? 0 : 260_000_000
+            )
         }
         panelContentDirection = panelNavigation.open(panel, asDetail: returningToParent || (panel.isSettingsDetail && activePanel != nil))
         let animation = panelState.openingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
@@ -6272,12 +6298,7 @@ private struct ReaderScreen: View {
             closeCatalogToReading()
             return
         }
-        sourceSearchLaunchTask?.cancel()
-        sourceSearchLaunchTask = nil
-        isPreparingSourceSwitchSearch = false
-        if closingPanel == .sourceSwitch {
-            viewModel.cancelAlternativeSourceSearch()
-        }
+        cancelSourceSwitchSearchLaunch(cancelRunningSearch: closingPanel == .sourceSwitch)
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
         let animation = panelState.closingAnimation(reduceMotion: reduceMotion, isFullScreen: false)

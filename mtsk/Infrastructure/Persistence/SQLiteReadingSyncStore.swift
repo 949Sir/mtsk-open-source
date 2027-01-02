@@ -40,10 +40,7 @@ struct SQLiteReadingSyncStore: Sendable {
             (id, date) = (entry.bookID, entry.updatedAt)
             if applyingRemote {
                 statements.append(makeProgressInsertStatement(from: entry, policy: .cloud))
-                statements.append(SQLiteStatement(
-                    "DELETE FROM schema_migrations WHERE id = ?;",
-                    bindings: [.text(ReadingDataSanitizeMigrationIDs.progressSanitize)]
-                ))
+                statements.append(contentsOf: Database.clearMigrationStatements(ReadingDataSanitizeMigrationIDs.progressSanitize))
             }
         } else if let note = CloudSyncRecordMapper.annotationEntry(from: record) {
             (id, date) = (note.id, note.updatedAt)

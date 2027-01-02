@@ -896,6 +896,79 @@ final class RecommendationDataLayerTests: XCTestCase {
         XCTAssertEqual(picks.map(\.alias), ["brandNew", "nearlyNew"])
     }
 
+    /// UCB 比较器不得使用两两容差破坏严格弱序：同 sampleCount 下 A=0.50018(z)、B=0.50009(y)、C=0.50000(x)
+    /// 必须满足反自反、反对称与三元传递性，且任意输入排列均输出一致顺序（非有限分值统一置后按 alias 排序）。
+    func testUCBExplorationComparatorSatisfiesStrictWeakOrderingTransitivity() {
+        struct MockSource { let alias: String; let health: Double; let samples: Int }
+        let a = MockSource(alias: "z", health: 0.50018, samples: 0)
+        let b = MockSource(alias: "y", health: 0.50009, samples: 0)
+        let c = MockSource(alias: "x", health: 0.50000, samples: 0)
+
+        let cmp: (MockSource, MockSource) -> Bool = { lhs, rhs in
+            RecommendationSourceSampling.isHigherUCBPriority(
+                lhsUCB: lhs.health, lhsAlias: lhs.alias,
+                rhsUCB: rhs.health, rhsAlias: rhs.alias
+            )
+        }
+        // 反自反性
+        for s in [a, b, c] {
+            XCTAssertFalse(cmp(s, s))
+        }
+        // 严格传递且无环：A > B > C 且 A > C
+        XCTAssertTrue(cmp(a, b))
+        XCTAssertFalse(cmp(b, a))
+        XCTAssertTrue(cmp(b, c))
+        XCTAssertFalse(cmp(c, b))
+        XCTAssertTrue(cmp(a, c))
+        XCTAssertFalse(cmp(c, a))
+
+        let permutations: [[MockSource]] = [
+            [a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]
+        ]
+        for perm in permutations {
+            let exactPicks = RecommendationSourceSampling.ucbExplorationPicks(
+                perm,
+                excluding: [],
+                limit: 3,
+                explorationWeight: 0.0,
+                alias: { $0.alias },
+                healthScore: { $0.health },
+                sampleCount: { $0.samples }
+            )
+            XCTAssertEqual(exactPicks.map(\.alias), ["z", "y", "x"])
+
+            let bonusPicks = RecommendationSourceSampling.ucbExplorationPicks(
+                perm,
+                excluding: [],
+                limit: 3,
+                explorationWeight: 0.35,
+                alias: { $0.alias },
+                healthScore: { $0.health },
+                sampleCount: { $0.samples }
+            )
+            XCTAssertEqual(bonusPicks.map(\.alias), ["z", "y", "x"])
+        }
+
+        // 同分按 alias 打破平局，NaN / ±Inf 统一排在有限分值之后并按 alias 排序
+        let edgePool = [
+            MockSource(alias: "nan-b", health: .nan, samples: 0),
+            MockSource(alias: "tie-b", health: 0.5, samples: 0),
+            MockSource(alias: "inf-a", health: .infinity, samples: 0),
+            MockSource(alias: "tie-a", health: 0.5, samples: 0),
+            MockSource(alias: "nan-a", health: .nan, samples: 0)
+        ]
+        let edgePicks = RecommendationSourceSampling.ucbExplorationPicks(
+            edgePool,
+            excluding: [],
+            limit: 5,
+            explorationWeight: 0.0,
+            alias: { $0.alias },
+            healthScore: { $0.health },
+            sampleCount: { $0.samples }
+        )
+        XCTAssertEqual(edgePicks.map(\.alias), ["tie-a", "tie-b", "inf-a", "nan-a", "nan-b"])
+    }
+
     func testRankingRecallPrioritizesVerticalMatchedSources() {
         let candidates = [
             RecommendationRankingRecall.Candidate(alias: "generic", weight: 100, isDiscoverEligible: true, requiresWebView: false, healthScore: 0.8, isVerticalMatch: false),

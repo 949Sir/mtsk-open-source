@@ -485,6 +485,9 @@ private actor MinimalSearchGate {
     private var startedWaiters: [String: (UUID, CheckedContinuation<Void, Error>)] = [:]
     private var startedSources: Set<String> = []
     private var parked: [String: (CheckedContinuation<Behavior, Never>, Behavior)] = [:]
+    private var executionCount = 0
+
+    func totalExecutions() -> Int { executionCount }
 
     func configure(_ sourceID: String, behavior: Behavior) {
         behaviors[sourceID] = behavior
@@ -520,6 +523,7 @@ private actor MinimalSearchGate {
     }
 
     func execute(source: NormalizedBookSource) async throws -> ([SearchBookItem], SourceRunReport) {
+        executionCount += 1
         filterFlags[source.alias] = XBSSearchKeywordFilter.isEnabled
         let behavior = behaviors[source.alias] ?? .failure(ReaderError.networkFailure("unconfigured"))
         switch behavior {
@@ -1024,7 +1028,8 @@ private extension SourceSwitchMinimalTests {
         XCTAssertEqual(merged.completedSources, 4)
         XCTAssertEqual(merged.totalSources, 12)
 
-        // 2. 搜索中途取消（本轮已有其他源成功，证明非断网）仍将已失败坏源记入健康账。
+        // 2. 搜索中途取消（本轮已有其他源成功，证明非断网）仍将已失败坏源记入健康账：
+        //    通过 SearchProgressObserver 确定性确认 bad-1 与 good-1 两份报告已进入父任务 allReports，不依赖固定 sleep。
         let suite = "search-cancel-health-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1035,8 +1040,8 @@ private extension SourceSwitchMinimalTests {
         let slowSource = Self.makeSource(alias: "slow-1", name: "卡死源", sourceURL: "https://slow.example")
         let repo = MinimalSourceRepo(sources: [goodSource, badSource, slowSource])
         let gate = MinimalSearchGate()
-        await gate.configure("good-1", behavior: .success(title: "测试书", author: "作者"))
         await gate.configure("bad-1", behavior: .failure(SearchSourceTimeoutError(seconds: 8)))
+        await gate.configure("good-1", behavior: .gatedSuccess(title: "测试书", author: "作者"))
         await gate.configure("slow-1", behavior: .gatedSuccess(title: "慢书", author: "作者"))
 
         let searchUseCase = SearchBooksUseCase(
@@ -1047,13 +1052,23 @@ private extension SourceSwitchMinimalTests {
             userDefaults: defaults,
             healthStore: healthStore
         )
+        let observer = DeterministicSearchReportObserver()
 
         let searchTask = Task {
-            try await searchUseCase.execute(keyword: "测试书", scope: .all)
+            try await searchUseCase.execute(
+                keyword: "测试书",
+                scope: .all,
+                observer: observer,
+                publishFirstNonemptyImmediately: true
+            )
         }
+        // 先让 bad-1 失败进入父任务（触发首次进度回调），再放行 good-1（首次非空结果必立即触发回调）。
+        try await observer.waitUntilReported(["bad-1"])
+        try await gate.waitUntilStarted("good-1")
         try await gate.waitUntilStarted("slow-1")
-        // 等快源和坏源先完成进入 allReports，再由用户主动取消搜索。
-        try await Task.sleep(nanoseconds: 120_000_000)
+        await gate.resume("good-1")
+        try await observer.waitUntilReported(["bad-1", "good-1"])
+
         searchTask.cancel()
         await gate.resume("slow-1")
         do {
@@ -1065,4 +1080,191 @@ private extension SourceSwitchMinimalTests {
         XCTAssertEqual(healthStore.consecutiveFailures(alias: "good-1"), 0)
     }
 
+    /// 任务组已收完全部源但父任务在退出组后的检查间隙刚被取消时，仍必须把已回报的坏源记入健康账。
+    func testCancelledSearchAfterTaskGroupDrainsStillRecordsFailedSourceHealth() async throws {
+        let suite = "search-cancel-post-group-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let healthStore = SourceSearchHealthStore(defaults: defaults)
+
+        let badSource = Self.makeSource(alias: "bad-1", name: "失败源", sourceURL: "https://bad.example")
+        let goodSource = Self.makeSource(alias: "good-1", name: "正常源", sourceURL: "https://good.example")
+        let repo = MinimalSourceRepo(sources: [badSource, goodSource])
+        let gate = MinimalSearchGate()
+        await gate.configure("bad-1", behavior: .failure(SearchSourceTimeoutError(seconds: 8)))
+        await gate.configure("good-1", behavior: .gatedSuccess(title: "测试书", author: "作者"))
+
+        let searchUseCase = SearchBooksUseCase(
+            environment: .current,
+            sourceRepository: repo,
+            runner: MinimalRunner(gate: gate, stageStub: nil),
+            deduplicator: SearchResultDeduplicator(),
+            userDefaults: defaults,
+            healthStore: healthStore
+        )
+        let cancelBox = SearchTaskCancelBox()
+        let observer = DeterministicSearchReportObserver { reports in
+            let aliases = Set(reports.map(\.sourceID))
+            if aliases.isSuperset(of: ["bad-1", "good-1"]) {
+                await cancelBox.cancel()
+            }
+        }
+
+        let searchTask = Task {
+            try await searchUseCase.execute(
+                keyword: "测试书",
+                scope: .all,
+                observer: observer,
+                publishFirstNonemptyImmediately: true
+            )
+        }
+        await cancelBox.set { searchTask.cancel() }
+        try await observer.waitUntilReported(["bad-1"])
+        try await gate.waitUntilStarted("good-1")
+        await gate.resume("good-1")
+
+        do {
+            _ = try await searchTask.value
+            XCTFail("组尾刚被取消的搜索应抛出 CancellationError")
+        } catch is CancellationError {}
+
+        XCTAssertEqual(healthStore.consecutiveFailures(alias: "bad-1"), 1, "组正常收完但父任务刚取消时也必须记录坏源健康账")
+        XCTAssertEqual(healthStore.consecutiveFailures(alias: "good-1"), 0)
+    }
+
+    /// 换源面板重搜排队后尚未获 MainActor 即关闭面板，后续排队任务获得执行机会时绝不能再发起新请求。
+    @MainActor
+    func testSourceSwitchLaunchCoordinatorPreventsQueuedReloadAfterPanelClose() async throws {
+        let candidateSource = Self.makeSource(alias: "cand-1", name: "候选源", sourceURL: "https://cand.example")
+        let repo = MinimalSourceRepo(sources: [candidateSource])
+        let gate = MinimalSearchGate()
+        await gate.configure("cand-1", behavior: .gatedSuccess(title: "测试书名", author: "作者甲"))
+        let stageStub = PrepareStageStub(chapterListSteps: [.succeed])
+        let commitSpy = CommitSpy()
+        let store = Self.makeReaderStore(repo: repo, gate: gate, stageStub: stageStub, commitSpy: commitSpy)
+
+        let coordinator = AlternativeSourceSearchLaunchCoordinator()
+        var isPanelOpen = true
+        var isPreparing = false
+
+        // 1. 重搜排队 -> 立刻关闭面板（排队任务尚未获主执行域）-> 让出主线程让排队任务有机会执行。
+        coordinator.schedule(
+            isPanelStillOpen: { isPanelOpen },
+            onPreparingChanged: { isPreparing = $0 },
+            operation: {
+                await store.loadAlternativeSources(forceRefresh: true)
+            }
+        )
+        isPanelOpen = false
+        coordinator.cancelPending { isPreparing = $0 }
+        store.cancelAlternativeSourceSearch()
+
+        for _ in 0..<8 {
+            await Task.yield()
+        }
+        let callsAfterClose = await gate.totalExecutions()
+        XCTAssertEqual(callsAfterClose, 0, "关闭面板后，已排队的重搜任务不得再发起搜源请求")
+        XCTAssertFalse(store.isLoadingSources)
+        XCTAssertFalse(isPreparing)
+
+        // 2. 重搜排队 -> 立刻取消并迅速重开面板（isPanelOpen 恢复 true）：代次已递增，旧排队任务仍不得启动。
+        isPanelOpen = true
+        coordinator.schedule(
+            isPanelStillOpen: { isPanelOpen },
+            onPreparingChanged: { isPreparing = $0 },
+            operation: {
+                await store.loadAlternativeSources(forceRefresh: true)
+            }
+        )
+        coordinator.cancelPending { isPreparing = $0 }
+        store.cancelAlternativeSourceSearch()
+        for _ in 0..<8 {
+            await Task.yield()
+        }
+        let callsAfterCancelledReopen = await gate.totalExecutions()
+        XCTAssertEqual(callsAfterCancelledReopen, 0, "代次变更后旧排队任务即便面板仍打开也不得启动")
+
+        // 3. 正常在面板打开态发起一次重搜：新请求正常执行并可被正常取消收尾。
+        coordinator.schedule(
+            isPanelStillOpen: { isPanelOpen },
+            onPreparingChanged: { isPreparing = $0 },
+            operation: {
+                await store.loadAlternativeSources(forceRefresh: true)
+            }
+        )
+        try await gate.waitUntilStarted("cand-1")
+        let callsDuringActiveSearch = await gate.totalExecutions()
+        XCTAssertEqual(callsDuringActiveSearch, 1)
+        coordinator.cancelPending { isPreparing = $0 }
+        store.cancelAlternativeSourceSearch()
+        await gate.resume("cand-1")
+    }
+
+}
+
+private actor SearchTaskCancelBox {
+    private var cancelHandler: (@Sendable () -> Void)?
+
+    func set(_ handler: @escaping @Sendable () -> Void) {
+        self.cancelHandler = handler
+    }
+
+    func cancel() {
+        cancelHandler?()
+    }
+}
+
+private actor DeterministicSearchReportObserver: SearchProgressObserver {
+    private var reportedAliases: Set<String> = []
+    private var waiters: [(UUID, Set<String>, CheckedContinuation<Void, Error>)] = []
+    private let onReports: (@Sendable ([SourceRunReport]) async -> Void)?
+
+    init(onReports: (@Sendable ([SourceRunReport]) async -> Void)? = nil) {
+        self.onReports = onReports
+    }
+
+    func searchProgressUpdated(_ items: [SearchBookItem], reports: [SourceRunReport]) async {
+        for report in reports {
+            reportedAliases.insert(report.sourceID)
+        }
+        var remaining: [(UUID, Set<String>, CheckedContinuation<Void, Error>)] = []
+        for waiter in waiters {
+            if reportedAliases.isSuperset(of: waiter.1) {
+                waiter.2.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        waiters = remaining
+        if let onReports {
+            await onReports(reports)
+        }
+    }
+
+    func searchFinished(isEmpty: Bool, hasMore: Bool) async {}
+    func searchCancelled(reason: String?) async {}
+
+    func waitUntilReported(_ requiredAliases: Set<String>) async throws {
+        if reportedAliases.isSuperset(of: requiredAliases) { return }
+        let token = UUID()
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            await self?.timeoutWaiter(token: token)
+        }
+        defer { timeoutTask.cancel() }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            if reportedAliases.isSuperset(of: requiredAliases) {
+                continuation.resume()
+            } else {
+                waiters.append((token, requiredAliases, continuation))
+            }
+        }
+    }
+
+    private func timeoutWaiter(token: UUID) {
+        if let index = waiters.firstIndex(where: { $0.0 == token }) {
+            let entry = waiters.remove(at: index)
+            entry.2.resume(throwing: MinimalGateTimeoutError())
+        }
+    }
 }

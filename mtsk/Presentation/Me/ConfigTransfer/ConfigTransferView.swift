@@ -463,7 +463,7 @@ struct ConfigTransferView: View {
                     resetResultMessage = nil
                     lastResultMessage = String(localized: "已撤销上一次导入，设置恢复到导入前的状态。")
                 } label: {
-                    Text(String(localized: "撤销上一次导入（\(undoSnapshot.count) 项）"))
+                    Text(String(localized: "撤销上一次导入（\(ConfigTransferService.visibleUndoCount(undoSnapshot)) 项）"))
                         .foregroundStyle(destructiveText)
                 }
                 .accessibilityIdentifier("configTransfer.undo")
