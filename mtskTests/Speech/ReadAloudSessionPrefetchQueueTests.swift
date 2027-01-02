@@ -469,13 +469,13 @@ struct ReadAloudSessionPrefetchQueueTests {
         }
         await waitUntilAsync("下一章第 1 段预取停在闸门") { await gate.waitingCount == 1 }
         #expect(harness.session.debugNextChapterPinnedCacheKeyCount() == 1)
-        let handles = await harness.session.debugPrefetchCompletionHandles()
-        #expect(handles.count == 1)
         #expect(!provider.requests.contains(where: { $0.text.contains("远") }))
 
+        let firstIDSet = Set(firstIDs)
         await gate.open()
-        for handle in handles {
-            await handle.waitForCompletion()
+        await waitUntil("下一章第 1 段预取完成入就绪表") {
+            !harness.session.debugReadySegmentIDs().subtracting(firstIDSet).isEmpty
         }
+        #expect(!provider.requests.contains(where: { $0.text.contains("远") }))
     }
 }
