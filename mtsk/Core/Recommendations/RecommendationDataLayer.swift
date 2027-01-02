@@ -658,6 +658,20 @@ enum RecommendationSourceSampling {
     /// UCB 新源探索名额（低样本新导入启用源的冷启动测活，计入采样窗口内，不额外扩并发）。
     static let ucbExplorationLimit = 2
 
+    /// UCB 候选严格弱序比较器：有限分值按精确降序优先（非有限值统一置后），同分按 `alias` 升序打破平局。
+    static func isHigherUCBPriority(
+        lhsUCB: Double,
+        lhsAlias: String,
+        rhsUCB: Double,
+        rhsAlias: String
+    ) -> Bool {
+        let lhsFinite = lhsUCB.isFinite
+        let rhsFinite = rhsUCB.isFinite
+        if lhsFinite != rhsFinite { return lhsFinite }
+        if lhsFinite, lhsUCB != rhsUCB { return lhsUCB > rhsUCB }
+        return lhsAlias < rhsAlias
+    }
+
     /// UCB 探索奖励选源（纯函数）：`score + c * sqrt(ln(total + 1) / (samples + 1))`。
     static func ucbExplorationPicks<Source>(
         _ candidates: [Source],
@@ -680,9 +694,12 @@ enum RecommendationSourceSampling {
                 return (source, healthScore(source) + bonus, alias(source))
             }
             .sorted { lhs, rhs in
-                if lhs.ucb.isNaN != rhs.ucb.isNaN { return !lhs.ucb.isNaN }
-                if !lhs.ucb.isNaN, abs(lhs.ucb - rhs.ucb) > 0.0001 { return lhs.ucb > rhs.ucb }
-                return lhs.alias < rhs.alias
+                Self.isHigherUCBPriority(
+                    lhsUCB: lhs.ucb,
+                    lhsAlias: lhs.alias,
+                    rhsUCB: rhs.ucb,
+                    rhsAlias: rhs.alias
+                )
             }
             .prefix(limit)
             .map(\.source)
