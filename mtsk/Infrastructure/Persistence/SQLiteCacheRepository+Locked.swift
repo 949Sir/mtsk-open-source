@@ -105,7 +105,10 @@ extension SQLiteCacheRepository {
         return recoveredIDs
     }
 
-    func decodeChapterCacheLocked(_ row: [String: SQLiteValue]) async throws -> ChapterCacheEntry? {
+    func decodeChapterCacheLocked(
+        _ row: [String: SQLiteValue],
+        touchLastAccess: Bool = true
+    ) async throws -> ChapterCacheEntry? {
         let id = row.string("id")
         let sourceID = row.string("source_id")
         let chapterURL = row.string("chapter_url")
@@ -133,7 +136,7 @@ extension SQLiteCacheRepository {
             let canonicalPath = fileStore.canonicalKey(filePath)
             let now = Date().timeIntervalSince1970
             let needsMetadataRepair = (storedBookURL == nil && bookURL != nil) || canonicalPath != filePath
-            let needsAccessTouch = (now - lastAccessAt) >= Self.lastAccessTouchInterval
+            let needsAccessTouch = touchLastAccess && (now - lastAccessAt) >= Self.lastAccessTouchInterval
             if needsMetadataRepair || needsAccessTouch {
                 try await database.execute(
                     "UPDATE chapter_cache SET last_access_at = ?, book_url = ?, file_path = ? WHERE id = ?;",
@@ -197,6 +200,34 @@ extension SQLiteCacheRepository {
             }
         }
         return entries
+    }
+
+    func fetchBatchAfterLocked(id cursorID: String?, limit: Int) async throws -> ChapterCacheMaintenanceBatch {
+        let safeLimit = max(1, limit)
+        let rows: [[String: SQLiteValue]]
+        if let cursorID {
+            rows = try await database.query(
+                "SELECT * FROM chapter_cache WHERE id > ? ORDER BY id ASC LIMIT ?;",
+                bindings: [.text(cursorID), .integer(Int64(safeLimit))]
+            )
+        } else {
+            rows = try await database.query(
+                "SELECT * FROM chapter_cache ORDER BY id ASC LIMIT ?;",
+                bindings: [.integer(Int64(safeLimit))]
+            )
+        }
+        var entries: [ChapterCacheEntry] = []
+        entries.reserveCapacity(rows.count)
+        for row in rows {
+            if let entry = try await decodeChapterCacheLocked(row, touchLastAccess: false) {
+                entries.append(entry)
+            }
+        }
+        return ChapterCacheMaintenanceBatch(
+            entries: entries,
+            lastScannedRowID: rows.last?.string("id"),
+            reachedEnd: rows.count < safeLimit
+        )
     }
 
     func saveLocked(_ entry: ChapterCacheEntry) async throws {

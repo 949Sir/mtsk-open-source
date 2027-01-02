@@ -172,6 +172,35 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         return rows.map(Self.makeProgressEntry(from:))
     }
 
+    func fetchProgressRepairScanRows() async throws -> [ProgressRepairScanRow] {
+        let rows = try await database.query(
+            """
+            SELECT id, book_id, chapter_url, chapter_title,
+                   COALESCE(source_id, '') AS source_id,
+                   COALESCE(chapter_id, '') AS chapter_id,
+                   CASE
+                       WHEN COALESCE(source_id, '') != ''
+                            OR COALESCE(chapter_id, '') != ''
+                            OR text_offset IS NOT NULL
+                       THEN 1 ELSE 0
+                   END AS has_locator
+            FROM reading_progress
+            ORDER BY updated_at DESC;
+            """
+        )
+        return rows.map { row in
+            ProgressRepairScanRow(
+                rowID: row.string("id"),
+                bookID: row.string("book_id"),
+                chapterURL: row.string("chapter_url"),
+                chapterTitle: row.string("chapter_title"),
+                sourceID: row.string("source_id"),
+                chapterID: row.string("chapter_id"),
+                hasLocator: row.integer("has_locator") != 0
+            )
+        }
+    }
+
     func fetchRecentSourceUsage(limit: Int = 2_000) async throws -> [String: RecentSourceUsage] {
         let safeLimit = max(1, limit)
         let rows = try await database.query(
@@ -726,6 +755,7 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             }
             let stmt = makeProgressInsertStatement(from: merged, policy: .restore)
             try db.execute(stmt.sql, bindings: stmt.bindings)
+            try db.clearMigration(ReadingDataSanitizeMigrationIDs.progressSanitize)
             return .applied(merged)
         }
         if case .applied = outcome {
@@ -757,6 +787,7 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             }
             let statement = makeProgressInsertStatement(from: entry, policy: .restore)
             try db.execute(statement.sql, bindings: statement.bindings)
+            try db.clearMigration(ReadingDataSanitizeMigrationIDs.progressSanitize)
             if let activeGroupID = activeGroupID?.trimmingCharacters(in: .whitespacesAndNewlines),
                !activeGroupID.isEmpty,
                (existing?.integer("in_bookshelf") ?? 0) == 0 {
@@ -794,6 +825,12 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             // 版本已在本事务内校验；这里直接无条件覆盖，不套用 .local 的按时间守卫。
             let stmt = makeProgressInsertStatement(from: next, policy: .restore)
             try db.execute(stmt.sql, bindings: stmt.bindings)
+            // 仅在异常改键或带入多行脏 URL 时清除修复标记，避免局域网/KOReader 正常翻页反复失效暖库标记。
+            if next.bookID != current.bookID
+                || next.chapterURL.contains("\n")
+                || next.chapterURL.contains("\r") {
+                try db.clearMigration(ReadingDataSanitizeMigrationIDs.progressSanitize)
+            }
             if next.isInBookshelf, let activeGroupID, !activeGroupID.isEmpty, !current.isInBookshelf {
                 let group = SQLiteBookExtraRepository.setGroupStatement(activeGroupID, bookID: next.bookID)
                 try db.execute(group.sql, bindings: group.bindings)
@@ -816,7 +853,10 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
     /// 恢复备份选了「云端/备份优先」时用：不受「只接受不更旧的进度」这条守卫限制。
     func saveReplacingNewer(_ entry: ReadingProgressEntry) async throws {
         let stmt = makeProgressInsertStatement(from: entry, policy: .restore)
-        try await database.execute(stmt.sql, bindings: stmt.bindings)
+        try await database.withTransaction { db in
+            try db.execute(stmt.sql, bindings: stmt.bindings)
+            try db.clearMigration(ReadingDataSanitizeMigrationIDs.progressSanitize)
+        }
         await didSave?()
     }
 

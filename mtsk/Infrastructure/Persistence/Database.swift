@@ -152,6 +152,13 @@ actor Database {
         )
     }
 
+    func clearMigration(_ id: String) throws {
+        try execute(
+            "DELETE FROM schema_migrations WHERE id = ?;",
+            bindings: [.text(id)]
+        )
+    }
+
     /// Guarded immediate transaction for transient source-switch replacement.
     ///
     /// The bookshelf guard (bookshelf progress row or any book_extra row),

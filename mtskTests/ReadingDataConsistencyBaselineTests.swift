@@ -1604,6 +1604,287 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         await database.closeForAppReset()
     }
 
+    // MARK: - B16 (D04): 启动修复 7 列轻量窄扫描、单次交接、暖库零构造与恢复重检
+
+    @MainActor
+    func testB16StartupProgressSanitizeUsesSingleNarrowScanZeroFullModelsOnCleanWarmDBAndRechecksAfterBackupRestore() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b16-progress-sanitize")
+        defer { cleanup() }
+
+        let baseProgressRepo = SQLiteProgressRepository(database: database)
+        let spyProgressRepo = CountingSanitizeProgressRepo(base: baseProgressRepo)
+        let cacheRepo = SQLiteCacheRepository(database: database)
+        let t100 = Date(timeIntervalSince1970: 1_736_070_100)
+
+        let cleanID = "src::https://fixture.invalid/books/clean-warm"
+        let dirtyBothOldID = "src::https://fixture.invalid/novel/888.html\nhttps://fixture.invalid/junk"
+        let dirtyBothCleanID = "src::https://fixture.invalid/novel/888.html"
+        let structuralOnlyID = "src::https://fixture.invalid/novel/999.html"
+
+        try await baseProgressRepo.save(ReadingProgressEntry(
+            bookID: cleanID,
+            bookTitle: "干净暖库书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/books/clean-warm/chapter/12",
+            chapterTitle: "第十二章 清风",
+            offset: 120,
+            createdAt: t100,
+            updatedAt: t100,
+            locator: nil,
+            isInBookshelf: true
+        ))
+        // 同时触发第一阶段身份归一化（多行 bookID）与第二阶段结构修复（根路径 + 非章节标题）
+        try await baseProgressRepo.save(ReadingProgressEntry(
+            bookID: dirtyBothOldID,
+            bookTitle: "双阶段修复书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/novel/888.html",
+            chapterTitle: "开始阅读",
+            offset: 0,
+            createdAt: t100,
+            updatedAt: t100,
+            locator: nil,
+            isInBookshelf: true
+        ))
+        // 仅触发第二阶段结构修复（干净 ID + 根路径 + 非章节标题）
+        try await baseProgressRepo.save(ReadingProgressEntry(
+            bookID: structuralOnlyID,
+            bookTitle: "仅结构修复书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/novel/999.html",
+            chapterTitle: "目录",
+            offset: 0,
+            createdAt: t100,
+            updatedAt: t100,
+            locator: nil,
+            isInBookshelf: true
+        ))
+
+        let useCase = SanitizeReadingDataUseCase(
+            cacheRepository: cacheRepo,
+            progressRepository: spyProgressRepo,
+            logger: AppLogger(),
+            isCacheSanitizeCompleted: { true },
+            markCacheSanitizeCompleted: {},
+            isProgressSanitizeCompleted: {
+                (try? await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)) ?? false
+            },
+            markProgressSanitizeCompleted: {
+                try? await database.markMigrationApplied(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+            }
+        )
+
+        // 1. 首次冷启动（无完成标记）：
+        //    Pass 1 仅做 1 次 7 列窄扫描，仅拉取 1 条脏身份完整模型，绝不构造无异常书与纯结构书的完整模型。
+        let criticalCount = await useCase.executeCriticalProgressRepairs()
+        XCTAssertEqual(criticalCount, 1)
+        let fetchAllAfterPass1 = await spyProgressRepo.fetchAllCount
+        let narrowAfterPass1 = await spyProgressRepo.narrowScanCount
+        let singleFetchAfterPass1 = await spyProgressRepo.singleFetchCount
+        XCTAssertEqual(fetchAllAfterPass1, 0, "启动修复不得再调用全表 fetchAll 构造全部进度模型")
+        XCTAssertEqual(narrowAfterPass1, 1)
+        XCTAssertEqual(singleFetchAfterPass1, 1)
+
+        //    Pass 2 复用 Pass 1 交接的 2 个结构候选 ID，不再二次扫表，完成全部结构修复并落迁移标记。
+        let report = await useCase.execute()
+        XCTAssertEqual(report.repairedProgressCount, 2)
+        XCTAssertEqual(Set(report.repairedBookIDs), [dirtyBothCleanID, structuralOnlyID])
+        let narrowAfterPass2 = await spyProgressRepo.narrowScanCount
+        let singleFetchAfterPass2 = await spyProgressRepo.singleFetchCount
+        let fetchAllAfterPass2 = await spyProgressRepo.fetchAllCount
+        XCTAssertEqual(fetchAllAfterPass2, 0)
+        XCTAssertEqual(narrowAfterPass2, 1, "Pass 2 必须复用 Pass 1 候选 ID，禁止连续两次扫表")
+        XCTAssertEqual(singleFetchAfterPass2, 3, "两阶段累计仅拉取 1 个身份候选 + 2 个结构候选，干净书 0 次完整解码")
+
+        let repairedBoth = try XCTUnwrap(try await baseProgressRepo.fetch(bookID: dirtyBothCleanID))
+        XCTAssertEqual(repairedBoth.chapterTitle, "双阶段修复书")
+        let repairedStructural = try XCTUnwrap(try await baseProgressRepo.fetch(bookID: structuralOnlyID))
+        XCTAssertEqual(repairedStructural.chapterTitle, "仅结构修复书")
+        let markedClean = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+        XCTAssertTrue(markedClean)
+
+        // 2. 暖库再次启动：命中完成标记，0 次窄扫描、0 次全量扫描、0 次单书拉取。
+        await spyProgressRepo.resetCounts()
+        let warmCritical = await useCase.executeCriticalProgressRepairs()
+        let warmReport = await useCase.execute()
+        XCTAssertEqual(warmCritical, 0)
+        XCTAssertFalse(warmReport.hasChanges)
+        let warmNarrow = await spyProgressRepo.narrowScanCount
+        let warmSingle = await spyProgressRepo.singleFetchCount
+        let warmFetchAll = await spyProgressRepo.fetchAllCount
+        XCTAssertEqual(warmNarrow, 0)
+        XCTAssertEqual(warmSingle, 0)
+        XCTAssertEqual(warmFetchAll, 0)
+
+        // 3. 备份恢复导入历史脏格式：写入事务自动清除完成标记，下次启动自动重新窄扫描自愈。
+        let restoredDirtyID = "src::https://fixture.invalid/books/from-old-backup\nline2"
+        let restoredCleanID = "src::https://fixture.invalid/books/from-old-backup"
+        _ = try await baseProgressRepo.mergeFromSelectiveBackup(
+            SelectiveBackupProgressMergeInput(
+                bookID: restoredDirtyID,
+                bookTitle: "旧备份书",
+                author: "作者",
+                coverURL: "",
+                chapterURL: "https://fixture.invalid/books/from-old-backup/ch-1",
+                chapterTitle: "第一章",
+                offset: 0,
+                createdAt: t100,
+                updatedAt: t100,
+                locator: nil
+            ),
+            mode: .readingProgress
+        )
+        let markerAfterBackup = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+        XCTAssertFalse(markerAfterBackup, "外部备份写入必须自动失效进度修复完成标记")
+
+        await spyProgressRepo.resetCounts()
+        let recheckCritical = await useCase.executeCriticalProgressRepairs()
+        _ = await useCase.execute()
+        XCTAssertEqual(recheckCritical, 1)
+        let healedBackupBook = try await baseProgressRepo.fetch(bookID: restoredCleanID)
+        XCTAssertNotNil(healedBackupBook)
+        let markerAfterRecheck = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+        XCTAssertTrue(markerAfterRecheck)
+
+        // 4. 目标冲突未完成时不得伪造完成标记。
+        try await database.clearMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+        try await baseProgressRepo.save(ReadingProgressEntry(
+            bookID: "src::https://fixture.invalid/books/clean-warm\nconflict",
+            bookTitle: "冲突脏书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/books/clean-warm/chapter/1",
+            chapterTitle: "第一章",
+            offset: 0,
+            createdAt: t100,
+            updatedAt: t100,
+            locator: nil,
+            isInBookshelf: true
+        ))
+        let conflictCritical = await useCase.executeCriticalProgressRepairs()
+        _ = await useCase.execute()
+        XCTAssertEqual(conflictCritical, 0)
+        let markerAfterConflict = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
+        XCTAssertFalse(markerAfterConflict, "存在未解决的目标冲突时不得标记修复完成")
+
+        await database.closeForAppReset()
+    }
+
+    // MARK: - B16 (D04): 旧章节缓存主键游标分批清理（边删不跳行 + 失败不标完成）
+
+    @MainActor
+    func testB16LegacyChapterCacheSanitizeUsesKeysetBatchesWithoutSkippingOnDeleteAndDefersMarkerOnFailure() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b16-cache-keyset")
+        defer { cleanup() }
+
+        let tempCacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("b16-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempCacheDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempCacheDir) }
+
+        let fileStore = ChapterContentFileStore(rootURL: tempCacheDir)
+        let baseCacheRepo = SQLiteCacheRepository(database: database, fileStore: fileStore)
+        let spyCacheRepo = SpiedCacheMaintenanceRepo(base: baseCacheRepo)
+        let progressRepo = SQLiteProgressRepository(database: database)
+
+        let now = Date(timeIntervalSince1970: 1_736_080_000)
+        let readableBody = String(repeating: "山间夜雨微凉，松风掠过檐角，长灯照见书页上细密的墨迹。", count: 14)
+
+        // 写入 7 条章节缓存（batchSize=2 -> 跨越 4 批）：交替分布无效短正文（需删除）、多行 URL（需迁移）与有效正文（保留）
+        let entries: [ChapterCacheEntry] = [
+            ChapterCacheEntry(
+                sourceID: "s1", chapterURL: "https://fixture.invalid/c/01",
+                title: "坏章1", rawContent: "请先登录", cleanContent: "请先登录", fetchedAt: now
+            ),
+            ChapterCacheEntry(
+                sourceID: "s1", chapterURL: "https://fixture.invalid/c/02",
+                title: "好章2", rawContent: readableBody, cleanContent: readableBody, fetchedAt: now
+            ),
+            ChapterCacheEntry(
+                sourceID: "s1", chapterURL: "https://fixture.invalid/c/03",
+                title: "坏章3", rawContent: "VIP 章节", cleanContent: "VIP 章节", fetchedAt: now
+            ),
+            ChapterCacheEntry(
+                sourceID: "s1", chapterURL: "https://fixture.invalid/c/04\nhttps://fixture.invalid/dup",
+                title: "多行章4", rawContent: readableBody, cleanContent: readableBody, fetchedAt: now
+            ),
+            ChapterCacheEntry(
+                sourceID: "s1", chapterURL: "https://fixture.invalid/c/05",
+                title: "坏章5", rawContent: "404", cleanContent: "404", fetchedAt: now
+            ),
+            ChapterCacheEntry(
+                sourceID: "s1", chapterURL: "https://fixture.invalid/c/06",
+                title: "好章6", rawContent: readableBody, cleanContent: readableBody, fetchedAt: now
+            ),
+            ChapterCacheEntry(
+                sourceID: "s1", chapterURL: "https://fixture.invalid/c/07",
+                title: "坏章7", rawContent: "加载失败", cleanContent: "加载失败", fetchedAt: now
+            )
+        ]
+        for entry in entries {
+            try await baseCacheRepo.save(entry)
+        }
+
+        let useCase = SanitizeReadingDataUseCase(
+            cacheRepository: spyCacheRepo,
+            progressRepository: progressRepo,
+            logger: AppLogger(),
+            isCacheSanitizeCompleted: {
+                (try? await database.hasAppliedMigration(SanitizeReadingDataUseCase.cacheSanitizeMigrationID)) ?? false
+            },
+            markCacheSanitizeCompleted: {
+                try? await database.markMigrationApplied(SanitizeReadingDataUseCase.cacheSanitizeMigrationID)
+            },
+            isProgressSanitizeCompleted: { true },
+            markProgressSanitizeCompleted: {},
+            cacheBatchSize: 2
+        )
+
+        // 1. 第 2 批注入磁盘/读取异常：不得写入完成标记，且绝不回退全量 fetchAll。
+        await spyCacheRepo.setFailOnBatchCallNumber(2)
+        let failedReport = await useCase.execute()
+        XCTAssertFalse(failedReport.hasChanges)
+        let markerAfterFail = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.cacheSanitizeMigrationID)
+        XCTAssertFalse(markerAfterFail, "分批清理中途失败不得标记完成")
+        let fetchAllAfterFail = await spyCacheRepo.fetchAllCount
+        XCTAssertEqual(fetchAllAfterFail, 0)
+
+        // 2. 解除故障后重试：沿主键 id ASC 稳定键游标完整清扫剩余所有脏章与多行 URL，不因删除跳行，完成后打标记。
+        await spyCacheRepo.setFailOnBatchCallNumber(nil)
+        await spyCacheRepo.resetCounts()
+        let report = await useCase.execute()
+        let batchCalls = await spyCacheRepo.batchCallCount
+        let fetchAllAfterSuccess = await spyCacheRepo.fetchAllCount
+        XCTAssertEqual(fetchAllAfterSuccess, 0)
+        XCTAssertGreaterThanOrEqual(batchCalls, 3)
+        XCTAssertEqual(report.repairedCacheCount, 1)
+        // 第 1 批已在失败前的第一次运行删掉了坏章1，剩余坏章3/5/7 均应全部清净
+        let remaining = try await baseCacheRepo.fetchAll(limit: 20)
+        let remainingURLs = Set(remaining.map(\.chapterURL))
+        XCTAssertEqual(remainingURLs, [
+            "https://fixture.invalid/c/02",
+            "https://fixture.invalid/c/04",
+            "https://fixture.invalid/c/06"
+        ], "全部 4 条无效缓存必须被彻底删除，2 条好章与 1 条迁移后的多行章必须完整保留")
+        let markerAfterSuccess = try await database.hasAppliedMigration(SanitizeReadingDataUseCase.cacheSanitizeMigrationID)
+        XCTAssertTrue(markerAfterSuccess)
+
+        // 3. 暖库再次运行：零缓存批次查询。
+        await spyCacheRepo.resetCounts()
+        _ = await useCase.execute()
+        let warmBatchCalls = await spyCacheRepo.batchCallCount
+        XCTAssertEqual(warmBatchCalls, 0)
+
+        await database.closeForAppReset()
+    }
+
     // MARK: - Helpers
 
     private func makeTempDatabase(prefix: String) throws -> (Database, () -> Void) {
@@ -1785,6 +2066,10 @@ private actor HookedSelectiveBackupProgressRepo: ProgressRepositoryProtocol {
         return rows
     }
 
+    func fetchProgressRepairScanRows() async throws -> [ProgressRepairScanRow] {
+        try await base.fetchProgressRepairScanRows()
+    }
+
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] {
         try await base.fetchBookshelf(limit: limit)
     }
@@ -1857,5 +2142,181 @@ private actor HookedSelectiveBackupProgressRepo: ProgressRepositoryProtocol {
 
     func fetchAllBookIDs() async throws -> Set<String> {
         try await base.fetchAllBookIDs()
+    }
+}
+
+private actor CountingSanitizeProgressRepo: ProgressRepositoryProtocol {
+    private let base: any ProgressRepositoryProtocol
+    private(set) var fetchAllCount = 0
+    private(set) var narrowScanCount = 0
+    private(set) var singleFetchCount = 0
+
+    init(base: any ProgressRepositoryProtocol) {
+        self.base = base
+    }
+
+    func resetCounts() {
+        fetchAllCount = 0
+        narrowScanCount = 0
+        singleFetchCount = 0
+    }
+
+    func fetch(bookID: String) async throws -> ReadingProgressEntry? {
+        singleFetchCount += 1
+        return try await base.fetch(bookID: bookID)
+    }
+
+    func fetchAll(limit: Int) async throws -> [ReadingProgressEntry] {
+        fetchAllCount += 1
+        return try await base.fetchAll(limit: limit)
+    }
+
+    func fetchAllUnbounded() async throws -> [ReadingProgressEntry] {
+        fetchAllCount += 1
+        return try await base.fetchAllUnbounded()
+    }
+
+    func fetchProgressRepairScanRows() async throws -> [ProgressRepairScanRow] {
+        narrowScanCount += 1
+        return try await base.fetchProgressRepairScanRows()
+    }
+
+    func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] {
+        try await base.fetchBookshelf(limit: limit)
+    }
+
+    func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
+        try await base.fetchBookshelfProgress(limit: limit)
+    }
+
+    func save(_ entry: ReadingProgressEntry) async throws {
+        try await base.save(entry)
+    }
+
+    func saveReturningOutcome(
+        _ entry: ReadingProgressEntry,
+        activeGroupIDOnFirstAdd: String?
+    ) async throws -> ProgressWriteOutcome {
+        try await base.saveReturningOutcome(entry, activeGroupIDOnFirstAdd: activeGroupIDOnFirstAdd)
+    }
+
+    func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws {
+        try await base.saveToBookshelf(entry, groupID: groupID)
+    }
+
+    func promoteToBookshelf(
+        _ seed: BookshelfPromotionSeed,
+        groupIntent: BookshelfGroupIntent,
+        ensureBookExtra: Bool
+    ) async throws -> BookshelfPromotionResult {
+        try await base.promoteToBookshelf(seed, groupIntent: groupIntent, ensureBookExtra: ensureBookExtra)
+    }
+
+    func syncFromReadAloud(_ listening: ReadAloudProgressEntry) async throws -> ReadAloudProgressSyncOutcome {
+        try await base.syncFromReadAloud(listening)
+    }
+
+    func applyProgressRepair(
+        originalBookID: String,
+        expectedOriginalUpdatedAt: Date,
+        repaired: ReadingProgressEntry
+    ) async throws -> ProgressRepairOutcome {
+        try await base.applyProgressRepair(
+            originalBookID: originalBookID,
+            expectedOriginalUpdatedAt: expectedOriginalUpdatedAt,
+            repaired: repaired
+        )
+    }
+
+    func mergeFromSelectiveBackup(
+        _ input: SelectiveBackupProgressMergeInput,
+        mode: SelectiveBackupProgressMergeMode
+    ) async throws -> SelectiveBackupProgressMergeOutcome {
+        try await base.mergeFromSelectiveBackup(input, mode: mode)
+    }
+
+    func saveReplacingNewer(_ entry: ReadingProgressEntry) async throws {
+        try await base.saveReplacingNewer(entry)
+    }
+
+    func remove(bookID: String) async throws {
+        try await base.remove(bookID: bookID)
+    }
+
+    func count() async throws -> Int {
+        try await base.count()
+    }
+
+    func countBookshelf() async throws -> Int {
+        try await base.countBookshelf()
+    }
+
+    func fetchAllBookIDs() async throws -> Set<String> {
+        try await base.fetchAllBookIDs()
+    }
+}
+
+private actor SpiedCacheMaintenanceRepo: CacheMaintenanceRepositoryProtocol {
+    private let base: any CacheMaintenanceRepositoryProtocol
+    private(set) var fetchAllCount = 0
+    private(set) var batchCallCount = 0
+    private var failOnBatchCallNumber: Int?
+
+    init(base: any CacheMaintenanceRepositoryProtocol) {
+        self.base = base
+    }
+
+    func setFailOnBatchCallNumber(_ number: Int?) {
+        failOnBatchCallNumber = number
+    }
+
+    func resetCounts() {
+        fetchAllCount = 0
+        batchCallCount = 0
+    }
+
+    func fetch(sourceID: String, chapterURL: String) async throws -> ChapterCacheEntry? {
+        try await base.fetch(sourceID: sourceID, chapterURL: chapterURL)
+    }
+
+    func cachedChapterIDs(sourceID: String, chapterIDs: [String]) async throws -> Set<String> {
+        try await base.cachedChapterIDs(sourceID: sourceID, chapterIDs: chapterIDs)
+    }
+
+    func save(_ entry: ChapterCacheEntry) async throws {
+        try await base.save(entry)
+    }
+
+    func remove(sourceID: String, chapterURL: String) async throws {
+        try await base.remove(sourceID: sourceID, chapterURL: chapterURL)
+    }
+
+    func fetchChapterList(sourceID: String, chapterListURL: String) async throws -> ChapterListCacheEntry? {
+        try await base.fetchChapterList(sourceID: sourceID, chapterListURL: chapterListURL)
+    }
+
+    func saveChapterList(_ entry: ChapterListCacheEntry) async throws {
+        try await base.saveChapterList(entry)
+    }
+
+    func fetchAll(limit: Int) async throws -> [ChapterCacheEntry] {
+        fetchAllCount += 1
+        return try await base.fetchAll(limit: limit)
+    }
+
+    func fetchBatchAfter(id cursorID: String?, limit: Int) async throws -> ChapterCacheMaintenanceBatch {
+        batchCallCount += 1
+        if failOnBatchCallNumber == batchCallCount {
+            throw ReaderError.storageFailure("模拟第 \(batchCallCount) 批缓存读取失败")
+        }
+        return try await base.fetchBatchAfter(id: cursorID, limit: limit)
+    }
+
+    func remove(ids: [String]) async throws {
+        try await base.remove(ids: ids)
+    }
+
+    func count() async throws -> Int {
+        try await base.count()
     }
 }

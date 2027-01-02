@@ -200,6 +200,12 @@ actor SQLiteCacheRepository: CacheMaintenanceRepositoryProtocol {
         }
     }
 
+    func fetchBatchAfter(id cursorID: String?, limit: Int) async throws -> ChapterCacheMaintenanceBatch {
+        try await withExclusiveCacheAccess {
+            try await fetchBatchAfterLocked(id: cursorID, limit: limit)
+        }
+    }
+
     func save(_ entry: ChapterCacheEntry) async throws {
         try await withExclusiveCacheAccess {
             try await saveLocked(entry)

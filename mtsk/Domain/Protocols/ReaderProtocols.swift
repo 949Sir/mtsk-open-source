@@ -385,11 +385,60 @@ extension ReadingProgressEntry {
     }
 }
 
+/// 数据启动自愈迁移标记常量（Domain 共享，避免 Infrastructure 反向依赖 Application，B16 / D04）。
+enum ReadingDataSanitizeMigrationIDs {
+    static let cacheSanitize = "019_chapter_cache_sanitize_v2"
+    static let progressSanitize = "020_reading_progress_sanitize_v1"
+}
+
+/// 进度启动修复轻量投影（B16 / D04）：仅提取判定身份与结构健康所需的 7 列，
+/// 无异常记录不构造完整 `ReadingProgressEntry` 与 `ReaderLocator`。
+struct ProgressRepairScanRow: Equatable, Sendable {
+    let rowID: String
+    let bookID: String
+    let chapterURL: String
+    let chapterTitle: String
+    let sourceID: String
+    let chapterID: String
+    let hasLocator: Bool
+    let hasMismatchedLocatorFields: Bool
+
+    init(
+        rowID: String,
+        bookID: String,
+        chapterURL: String,
+        chapterTitle: String,
+        sourceID: String,
+        chapterID: String,
+        hasLocator: Bool,
+        hasMismatchedLocatorFields: Bool = false
+    ) {
+        self.rowID = rowID
+        self.bookID = bookID
+        self.chapterURL = chapterURL
+        self.chapterTitle = chapterTitle
+        self.sourceID = sourceID
+        self.chapterID = chapterID
+        self.hasLocator = hasLocator
+        self.hasMismatchedLocatorFields = hasMismatchedLocatorFields
+    }
+}
+
+/// 章节缓存稳定键分批维护页（B16 / D04）：按主键 `id ASC` 推进游标，
+/// 边删边扫绝不因 OFFSET 跳行，同时在损坏行被解码过滤时仍以原始最后一行主键推进游标。
+struct ChapterCacheMaintenanceBatch: Sendable {
+    let entries: [ChapterCacheEntry]
+    let lastScannedRowID: String?
+    let reachedEnd: Bool
+}
+
 protocol ProgressRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> ReadingProgressEntry?
     func fetchAll(limit: Int) async throws -> [ReadingProgressEntry]
     /// 无上限读取全部进度记录（单次查询，消除先 count 再 fetchAll(limit:) 之间新增记录挤掉旧记录的窗口，B09 / D02）。
     func fetchAllUnbounded() async throws -> [ReadingProgressEntry]
+    /// 轻量投影扫描全部进度行的修复判定列（B16 / D04）。
+    func fetchProgressRepairScanRows() async throws -> [ProgressRepairScanRow]
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry]
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot]
     /// 读取单本在架书籍的完整快照（供单书增量刷新使用）。
@@ -427,6 +476,24 @@ extension ProgressRepositoryProtocol {
     func fetchAllUnbounded() async throws -> [ReadingProgressEntry] {
         let limit = max(50_000, try await count())
         return try await fetchAll(limit: limit)
+    }
+
+    func fetchProgressRepairScanRows() async throws -> [ProgressRepairScanRow] {
+        try await fetchAllUnbounded().map { entry in
+            let mismatched = entry.locator.map { locator in
+                locator.bookID != entry.bookID || locator.chapterURL != entry.chapterURL
+            } ?? false
+            return ProgressRepairScanRow(
+                rowID: entry.bookID,
+                bookID: entry.bookID,
+                chapterURL: entry.chapterURL,
+                chapterTitle: entry.chapterTitle,
+                sourceID: entry.locator?.sourceID ?? "",
+                chapterID: entry.locator?.chapterID ?? "",
+                hasLocator: entry.locator != nil,
+                hasMismatchedLocatorFields: mismatched
+            )
+        }
     }
 
     func fetchAllBookIDs() async throws -> Set<String> {
@@ -965,8 +1032,30 @@ extension CacheRepositoryProtocol {
 
 protocol CacheMaintenanceRepositoryProtocol: CacheRepositoryProtocol, Sendable {
     func fetchAll(limit: Int) async throws -> [ChapterCacheEntry]
+    /// 按主键 `id ASC` 游标稳定分批读取章节缓存（B16 / D04）。
+    func fetchBatchAfter(id cursorID: String?, limit: Int) async throws -> ChapterCacheMaintenanceBatch
     func remove(ids: [String]) async throws
     func count() async throws -> Int
+}
+
+extension CacheMaintenanceRepositoryProtocol {
+    func fetchBatchAfter(id cursorID: String?, limit: Int) async throws -> ChapterCacheMaintenanceBatch {
+        let safeLimit = max(1, limit)
+        let total = max(try await count(), safeLimit)
+        let sorted = try await fetchAll(limit: total).sorted { $0.id < $1.id }
+        let filtered: [ChapterCacheEntry]
+        if let cursorID {
+            filtered = sorted.filter { $0.id > cursorID }
+        } else {
+            filtered = sorted
+        }
+        let page = Array(filtered.prefix(safeLimit))
+        return ChapterCacheMaintenanceBatch(
+            entries: page,
+            lastScannedRowID: page.last?.id,
+            reachedEnd: filtered.count <= safeLimit
+        )
+    }
 }
 
 protocol SourceActionRunning {

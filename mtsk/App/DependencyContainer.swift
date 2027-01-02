@@ -824,6 +824,12 @@ final class DependencyContainer: ObservableObject {
             },
             markCacheSanitizeCompleted: {
                 try? await migrationDatabase.markMigrationApplied(SanitizeReadingDataUseCase.cacheSanitizeMigrationID)
+            },
+            isProgressSanitizeCompleted: {
+                (try? await migrationDatabase.hasAppliedMigration(SanitizeReadingDataUseCase.progressSanitizeMigrationID)) ?? false
+            },
+            markProgressSanitizeCompleted: {
+                try? await migrationDatabase.markMigrationApplied(SanitizeReadingDataUseCase.progressSanitizeMigrationID)
             }
         )
         // Heavy objects (JSRuntime, WebViewRunner, SourceActionRunner, network UseCases)

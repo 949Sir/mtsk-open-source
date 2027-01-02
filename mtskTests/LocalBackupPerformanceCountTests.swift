@@ -228,6 +228,9 @@ private actor CountingProgressRepository: ProgressRepositoryProtocol {
         fetchAllCount += 1
         return try await base.fetchAllUnbounded()
     }
+    func fetchProgressRepairScanRows() async throws -> [ProgressRepairScanRow] {
+        try await base.fetchProgressRepairScanRows()
+    }
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] { try await base.fetchBookshelf(limit: limit) }
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] { try await base.fetchBookshelfProgress(limit: limit) }
     func save(_ entry: ReadingProgressEntry) async throws { try await base.save(entry) }
