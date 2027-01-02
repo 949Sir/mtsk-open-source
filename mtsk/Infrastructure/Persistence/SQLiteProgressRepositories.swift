@@ -212,7 +212,7 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             FROM (
                 SELECT source_id, in_bookshelf, updated_at
                 FROM reading_progress
-                ORDER BY updated_at DESC
+                ORDER BY updated_at DESC, id ASC
                 LIMIT ?
             )
             WHERE source_id <> ''

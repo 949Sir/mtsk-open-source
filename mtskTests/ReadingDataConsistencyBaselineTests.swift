@@ -2591,6 +2591,163 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         await database.closeForAppReset()
     }
 
+    // MARK: - B28 (D06): 最近 2,000 条来源聚合确定性排序与搜索候选代次缓存失效
+
+    func testB28D06RecentSourceUsageDeterministicTieBreakAndSearchCandidatesGenerationCache() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b28-d06-search")
+        defer { cleanup() }
+
+        let progressRepo = SQLiteProgressRepository(database: database)
+        let sourceRepo = SQLiteSourceRepository(database: database)
+        let baseTS: Double = 1_736_250_000
+        let boundaryTS = baseTS + 100
+
+        // 1. 2,001 条阅读进度：包含空 source_id（先取最近 2,000 条再排除空来源）与边界第 2,000/2,001 条同时间戳。
+        try await database.withTransaction { db in
+            for idx in 0..<2_001 {
+                let id: String
+                let ts: Double
+                let sourceID: String
+                let inShelf: Int64
+                if idx < 1_999 {
+                    id = String(format: "row-%04d", idx)
+                    ts = baseTS + 1_000 + Double(idx)
+                    sourceID = (idx % 5 == 0) ? "" : "src-\(idx % 4)"
+                    inShelf = (idx % 2 == 0) ? 1 : 0
+                } else if idx == 1_999 {
+                    // 边界并列两条：alpha 排在 zeta 之前（id ASC），alpha 进入前 2,000，zeta 被截出。
+                    id = "tie-alpha"
+                    ts = boundaryTS
+                    sourceID = "src-tie-win"
+                    inShelf = 1
+                } else {
+                    id = "tie-zeta"
+                    ts = boundaryTS
+                    sourceID = "src-tie-out"
+                    inShelf = 1
+                }
+                try db.execute(
+                    """
+                    INSERT INTO reading_progress (
+                        id, book_id, source_id, book_title, author, cover_url, cover_local_path,
+                        chapter_url, chapter_title, offset, in_bookshelf, created_at, updated_at
+                    ) VALUES (?, ?, ?, '书', '作者', '', '', ?, '第一章', 0, ?, ?, ?);
+                    """,
+                    bindings: [
+                        .text(id),
+                        .text(id),
+                        .text(sourceID),
+                        .text("https://fixture.invalid/\(id)/c1"),
+                        .integer(inShelf),
+                        .double(ts),
+                        .double(ts)
+                    ]
+                )
+            }
+        }
+
+        let lightUsage = try await progressRepo.fetchRecentSourceUsage(limit: 2_000)
+        // 与基于 fetchAll(limit: 2_000) 的基线聚合逐源完全一致
+        let baselineEntries = try await progressRepo.fetchAll(limit: 2_000)
+        var expectedCounts: [String: (usage: Int, shelf: Int, lastReadAt: Date)] = [:]
+        for entry in baselineEntries {
+            guard let sourceID = entry.locator?.sourceID, !sourceID.isEmpty else { continue }
+            var acc = expectedCounts[sourceID] ?? (0, 0, .distantPast)
+            acc.usage += 1
+            if entry.isInBookshelf { acc.shelf += 1 }
+            if entry.updatedAt > acc.lastReadAt { acc.lastReadAt = entry.updatedAt }
+            expectedCounts[sourceID] = acc
+        }
+        XCTAssertEqual(Set(lightUsage.keys), Set(expectedCounts.keys))
+        XCTAssertEqual(lightUsage["src-tie-win"]?.usageCount, 1, "同时间戳边界应按 id ASC 稳定纳入 tie-alpha")
+        XCTAssertNil(lightUsage["src-tie-out"], "同时间戳第 2,001 条 tie-zeta 必须稳定落在前 2,000 之外")
+        for (sourceID, expected) in expectedCounts {
+            let actual = try XCTUnwrap(lightUsage[sourceID])
+            XCTAssertEqual(actual.usageCount, expected.usage)
+            XCTAssertEqual(actual.bookshelfCount, expected.shelf)
+            XCTAssertEqual(actual.lastReadAt.timeIntervalSince1970, expected.lastReadAt.timeIntervalSince1970, accuracy: 0.001)
+        }
+
+        // 2. fetchSearchCandidates 代次缓存、并发合并、启停/排序/删除/内存告警失效。
+        func makeLegadoStored(alias: String, name: String, url: String, weight: Int = 0) -> StoredSource {
+            let action = SourceAction(
+                actionID: "searchBook", parserID: "Legado", host: url, httpHeaders: nil,
+                validConfig: nil, responseFormatType: "json", responseDecryptType: nil, jsParser: nil,
+                requestInfo: "\(url)/search?q={{key}}", list: nil, bookName: nil, title: nil, detailUrl: nil,
+                url: nil, author: nil, cover: nil, desc: nil, cat: nil, status: nil,
+                lastChapterTitle: nil, updateTime: nil, chapterListUrl: nil, content: nil,
+                nextPageUrl: nil, moreKeys: nil
+            )
+            let normalizedAction = NormalizedSourceAction(
+                actionID: "searchBook", parserID: "Legado", host: url, httpHeaders: [:],
+                validConfig: nil, responseFormatType: "json", responseDecryptType: nil, jsParser: nil,
+                requestInfo: "\(url)/search?q={{key}}", list: nil, bookName: nil, title: nil, detailUrl: nil,
+                url: nil, author: nil, cover: nil, desc: nil, cat: nil, status: nil,
+                lastChapterTitle: nil, updateTime: nil, chapterListUrl: nil, content: nil,
+                nextPageUrl: nil, moreKeys: [:]
+            )
+            let rawJSON = """
+            {"bookSourceName":"\(name)","bookSourceUrl":"\(url)","bookSourceGroup":"测试","enabled":true,"enabledExplore":false,"weight":\(weight),"searchUrl":"\(url)/search?q={{key}}"}
+            """
+            let legado = try? JSONDecoder().decode(LegadoBookSource.self, from: Data(rawJSON.utf8))
+            let bookSource = BookSource(
+                sourceName: name, sourceUrl: url, sourceGroup: "测试", sourceType: "text",
+                enable: 1, weight: String(weight), miniAppVersion: nil, lastModifyTime: nil, httpHeaders: nil,
+                searchBook: action, bookDetail: action, chapterList: action, chapterContent: action,
+                bookWorld: nil, legadoSource: legado, loginUrl: nil
+            )
+            let normalized = NormalizedBookSource(
+                alias: alias, sourceName: name, sourceUrl: url, sourceType: "text",
+                isEnabled: true, weight: weight, miniAppVersion: nil, lastModifyTime: nil, httpHeaders: [:],
+                searchBook: normalizedAction, bookDetail: normalizedAction, chapterList: normalizedAction,
+                chapterContent: normalizedAction, bookWorld: [:], ruleEngine: "legado", legadoSource: legado
+            )
+            let stamp = Date(timeIntervalSince1970: baseTS)
+            return StoredSource(
+                alias: alias, rawJSON: rawJSON, importedAt: stamp, updatedAt: stamp,
+                source: bookSource, normalized: normalized
+            )
+        }
+
+        _ = try await sourceRepo.upsert(makeLegadoStored(alias: "d06-a", name: "甲源", url: "https://d06-a.example", weight: 10))
+        _ = try await sourceRepo.upsert(makeLegadoStored(alias: "d06-b", name: "乙源", url: "https://d06-b.example", weight: 20))
+
+        let first = try await sourceRepo.fetchSearchCandidates()
+        let second = try await sourceRepo.fetchSearchCandidates()
+        XCTAssertEqual(first.map(\.alias), ["d06-a", "d06-b"])
+        XCTAssertEqual(second.map(\.alias), ["d06-a", "d06-b"])
+        let buildsAfterHit = await sourceRepo.executionDiagnostics().searchCandidateBuilds
+        XCTAssertEqual(buildsAfterHit, 1, "同一书源代次内重复搜索必须命中候选缓存，零重复 SQL/JSON 解码")
+
+        // 手动排序变化必须立即失效并反映新顺序
+        try await sourceRepo.updateCustomOrders([(alias: "d06-b", order: 1), (alias: "d06-a", order: 2)])
+        let reordered = try await sourceRepo.fetchSearchCandidates()
+        XCTAssertEqual(reordered.map(\.alias), ["d06-b", "d06-a"])
+        let buildsAfterOrder = await sourceRepo.executionDiagnostics().searchCandidateBuilds
+        XCTAssertEqual(buildsAfterOrder, 2)
+
+        // 停用书源必须立即失效并从候选移除
+        try await sourceRepo.setSourceEnabled("d06-b", enabled: false)
+        let afterDisable = try await sourceRepo.fetchSearchCandidates()
+        XCTAssertEqual(afterDisable.map(\.alias), ["d06-a"])
+        let buildsAfterDisable = await sourceRepo.executionDiagnostics().searchCandidateBuilds
+        XCTAssertEqual(buildsAfterDisable, 3)
+
+        // 内存告警释放缓存后下次查询重建且结果一致
+        await sourceRepo.dropDecodedSourceList()
+        let afterDrop = try await sourceRepo.fetchSearchCandidates()
+        XCTAssertEqual(afterDrop.map(\.alias), ["d06-a"])
+        let buildsAfterDrop = await sourceRepo.executionDiagnostics().searchCandidateBuilds
+        XCTAssertEqual(buildsAfterDrop, 4)
+
+        // 删除书源后失效为空
+        try await sourceRepo.deleteSource("d06-a")
+        let afterDelete = try await sourceRepo.fetchSearchCandidates()
+        XCTAssertTrue(afterDelete.isEmpty)
+
+        await database.closeForAppReset()
+    }
+
     // MARK: - Helpers
 
     private func makeTempDatabase(prefix: String) throws -> (Database, () -> Void) {
