@@ -1371,6 +1371,11 @@ private struct ReaderScreen: View {
             guard scenePhase == .active else { return }
             viewModel.handleEnergyPolicyChange()
         }
+        .readerOnChange(of: viewModel.retiredByExternalSourceSwitch) { retired in
+            guard retired else { return }
+            lanSyncJumpTask?.cancel()
+            exitReader(reason: "lan-source-switch", emitHaptic: false)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .lanReadingProgressDidSync)) { notification in
             handleLANExternalProgressSync(notification)
         }
@@ -4530,11 +4535,8 @@ private struct ReaderScreen: View {
               !didRequestReaderExit else {
             return
         }
-        let targetChapter = viewModel.chapters.indices.contains(event.chapterIndex)
-            ? viewModel.chapters[event.chapterIndex]
-            : nil
-        let isSameChapter = (targetChapter?.id == viewModel.currentChapter.id)
-            || (viewModel.chapterIndex == event.chapterIndex)
+        let targetChapter = event.resolveChapter(in: viewModel.chapters)
+        let isSameChapter = targetChapter?.id == viewModel.currentChapter.id
         if isSameChapter, abs(currentPageLocation.textOffset - event.textOffset) <= 16 {
             return
         }

@@ -806,7 +806,8 @@ struct SanitizeReadingDataUseCase: Sendable {
         for row in scanRows {
             try Task.checkCancellation()
             if ReadingDataHealth.needsCriticalIdentityRepair(row) {
-                guard let entry = try await fetchProgressForRepair(rowID: row.rowID, bookID: row.bookID) else {
+                guard let entry = try await fetchProgressForRepair(rowID: row.rowID, bookID: row.bookID),
+                      entry.bookID == row.bookID else {
                     result.hadIncompleteOrConflict = true
                     continue
                 }
@@ -820,7 +821,7 @@ struct SanitizeReadingDataUseCase: Sendable {
                     continue
                 }
                 let outcome = try await progressRepository.applyProgressRepair(
-                    originalBookID: row.rowID,
+                    originalBookID: row.bookID,
                     expectedOriginalUpdatedAt: entry.updatedAt,
                     repaired: repairedEntry
                 )

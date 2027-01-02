@@ -7,6 +7,9 @@ enum LANReadingError: Error, Equatable {
 
 /// Shared with the book worker so queued writes can be cancelled at commit time.
 final class LANReadPermit: @unchecked Sendable {
+    // Only the LAN switch task carries this permit across the use case and database actor.
+    @TaskLocal static var sourceSwitch: LANReadPermit?
+
     private let lock = NSLock()
     private var valid = true
     var active: Bool {

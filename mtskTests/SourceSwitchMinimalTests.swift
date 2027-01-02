@@ -365,6 +365,34 @@ final class SourceSwitchMinimalTests: XCTestCase {
     }
 
     @MainActor
+    func testExternalReplacementRetiresOpenReaderOnlyAfterCommit() async throws {
+        let store = Self.makeReaderStore(
+            repo: MinimalSourceRepo(sources: []), gate: MinimalSearchGate(),
+            stageStub: PrepareStageStub(chapterListSteps: [.succeed], contentStep: .park), commitSpy: CommitSpy()
+        )
+        do {
+            _ = try await ReaderStore.withExternalSourceSwitch(from: store.bookID) { throw LANReadingError.expired }
+            XCTFail("Revoked switch committed")
+        } catch LANReadingError.expired { }
+        XCTAssertFalse(store.retiredByExternalSourceSwitch)
+        let now = Date()
+        let replacement = ReadingProgressEntry(
+            bookID: "new", bookTitle: "书", author: "", coverURL: "", coverLocalPath: "", chapterURL: "/2",
+            chapterTitle: "第二章", offset: 0, createdAt: now, updatedAt: now, locator: nil, isInBookshelf: true
+        )
+        _ = try await ReaderStore.withExternalSourceSwitch(from: store.bookID) {
+            XCTAssertFalse(store.retiredByExternalSourceSwitch)
+            return SourceSwitchCommitResult(targetBookID: replacement.bookID, targetProgress: replacement,
+                                            targetExtra: nil, didReplaceBookshelfEntry: true)
+        }
+        XCTAssertTrue(store.retiredByExternalSourceSwitch)
+        do {
+            try await store.addToBookshelf()
+            XCTFail("Retired reader added back the deleted bookshelf entry")
+        } catch ReaderError.storageFailure { }
+    }
+
+    @MainActor
     func testCancelledSwitchOrContentPrecheckFailureDoesNotCommitSwitch() async throws {
         let cancelSourceID = "target-cancel-\(UUID().uuidString)"
         let failSourceID = "target-fail-\(UUID().uuidString)"

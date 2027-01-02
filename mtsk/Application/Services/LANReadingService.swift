@@ -1321,6 +1321,7 @@ final class LANReadingService: ObservableObject {
         let resolvedIndex = LANOnlineReading.resolveChapterIndex(in: opened.chapters, progress: freshProgress)
         return .init(["id": id, "kind": "online", "format": "online", "title": summary.title, "author": summary.author,
                       "chapters": opened.chapters.map(\.title),
+                      "catalogRevision": LANOnlineReading.catalogRevision(opened.chapters),
                       "resume": ["index": resolvedIndex,
                                  "fraction": freshProgress.locator?.progressPercent ?? freshProgress.offset,
                                  "offset": freshProgress.locator?.textOffset ?? 0],
@@ -1525,7 +1526,8 @@ final class LANReadingService: ObservableObject {
                 opened: self.onlineOpened[id],
                 candidate: candidate,
                 currentChapterIndex: chapterIndex,
-                overwriteTarget: overwrite
+                overwriteTarget: overwrite,
+                permit: permit
             )
             var rev = LANOnlineReading.revision(committed.newOpened.progress)
             var mappedOffset = committed.newOpened.progress.locator?.textOffset ?? 0
@@ -1608,6 +1610,7 @@ final class LANReadingService: ObservableObject {
             "author": newSummary.author,
             "sourceName": outcome.targetSourceName,
             "chapters": outcome.newOpened.chapters.map(\.title),
+            "catalogRevision": LANOnlineReading.catalogRevision(outcome.newOpened.chapters),
             "resume": [
                 "index": outcome.mappedIndex,
                 "fraction": resumeFraction,

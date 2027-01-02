@@ -1198,6 +1198,33 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
     // MARK: - B09 (D02): 启动修复单事务归一化、目标冲突与并发更新守卫
 
     @MainActor
+    func testCriticalRepairRestoresSingleLegacyPrimaryKeyWithoutChangingReadingPosition() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "legacy-pk")
+        defer { cleanup() }
+        let repo = SQLiteProgressRepository(database: database)
+        let bookID = "src::https://fixture.invalid/book"
+        let timestamp = Date(timeIntervalSince1970: 1_736_050_100)
+        try await repo.save(ReadingProgressEntry(
+            bookID: bookID, bookTitle: "旧书", author: "", coverURL: "", coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/book/1", chapterTitle: "第一章", offset: 0.35,
+            createdAt: timestamp, updatedAt: timestamp, locator: nil, isInBookshelf: true
+        ))
+        try await database.execute("UPDATE reading_progress SET id = 'legacy-pk' WHERE book_id = ?;", bindings: [.text(bookID)])
+        let repair = SanitizeReadingDataUseCase(
+            cacheRepository: SQLiteCacheRepository(database: database), progressRepository: repo, logger: AppLogger()
+        )
+        let repaired = await repair.executeCriticalProgressRepairs()
+        XCTAssertEqual(repaired, 1)
+        let rows = try await database.query("SELECT id, book_id, offset FROM reading_progress;")
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows.first?.string("id"), bookID)
+        XCTAssertEqual(rows.first?.string("book_id"), bookID)
+        XCTAssertEqual(rows.first?.double("offset"), 0.35)
+        let repeated = await repair.executeCriticalProgressRepairs()
+        XCTAssertEqual(repeated, 0)
+    }
+
+    @MainActor
     func testProgressRepairPreservesAmbiguousLegacyRows() async throws {
         let (database, cleanup) = try makeTempDatabase(prefix: "ambiguous-progress")
         defer { cleanup() }

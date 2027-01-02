@@ -247,19 +247,29 @@ actor Database {
             throw ReaderError.storageFailure(unavailableMessage ?? "database unavailable")
         }
 
-        try Self.withTransaction(dbPointer: dbPointer) {
-            if requireTargetNotBookshelf {
-                let status = try Self.transientTargetStatus(
-                    targetBookID: targetBookID,
-                    dbPointer: dbPointer
-                )
-                if status == .blockedByBookshelf {
-                    throw DatabaseTransientGuardViolation.targetBlockedByBookshelf(targetBookID)
+        func commit() throws {
+            try Self.withTransaction(dbPointer: dbPointer) {
+                if requireTargetNotBookshelf {
+                    let status = try Self.transientTargetStatus(
+                        targetBookID: targetBookID,
+                        dbPointer: dbPointer
+                    )
+                    if status == .blockedByBookshelf {
+                        throw DatabaseTransientGuardViolation.targetBlockedByBookshelf(targetBookID)
+                    }
+                }
+                for statement in statements {
+                    try Self.execute(statement, dbPointer: dbPointer)
                 }
             }
-            for statement in statements {
-                try Self.execute(statement, dbPointer: dbPointer)
+        }
+        if let permit = LANReadPermit.sourceSwitch {
+            try permit.withActive {
+                try Task.checkCancellation()
+                try commit()
             }
+        } else {
+            try commit()
         }
     }
 

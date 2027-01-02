@@ -502,6 +502,9 @@ final class ReaderStore: ObservableObject {
     @Published private(set) var isAddingToBookshelf = false
     private let progressSaveGate = ReaderProgressSaveGate()
     private var progressSavesSuspended = false
+    @Published private(set) var retiredByExternalSourceSwitch = false
+    private static let openReaders = NSHashTable<ReaderStore>.weakObjects()
+    private static var externalReplacements = Set<String>()
 
     init(
         bookID: String,
@@ -592,6 +595,8 @@ final class ReaderStore: ObservableObject {
         )
         self.commitPreparedSourceSwitchUseCase = commitPreparedSourceSwitchUseCase
         self.pageWindowCenterChapterIndex = self.chapterIndex
+        Self.openReaders.add(self)
+        if Self.externalReplacements.contains(bookID) { suspendProgressSaves() }
     }
 
     deinit {
@@ -2270,7 +2275,7 @@ final class ReaderStore: ObservableObject {
     }
 
     func switchToSource(_ source: AlternativeSource, preservedOffset: Double) async throws -> String {
-        guard !isSwitchingSource, !isAddingToBookshelf, sourceSwitchConflict == nil else {
+        guard !progressSavesSuspended, !isSwitchingSource, !isAddingToBookshelf, sourceSwitchConflict == nil else {
             throw ReaderError.storageFailure("换源处理中，请稍后再试。")
         }
         isSwitchingSource = true
@@ -3324,6 +3329,38 @@ final class ReaderStore: ObservableObject {
         progressSavesSuspended = true
         debouncedProgressSaveTask?.cancel()
         debouncedProgressSaveTask = nil
+    }
+
+    /// Serialize a remote replacement with pending writes in all open windows.
+    /// Keep the old ID suspended through the final flush on reader dismissal.
+    static func withExternalSourceSwitch(
+        from oldID: String,
+        commit: @MainActor () async throws -> SourceSwitchCommitResult
+    ) async throws -> SourceSwitchCommitResult {
+        func activeReaders() -> [ReaderStore] {
+            openReaders.allObjects.filter { $0.bookID == oldID && !$0.retiredByExternalSourceSwitch }
+        }
+        let readers = activeReaders()
+        guard readers.allSatisfy({
+            !$0.isSwitchingSource && !$0.isAddingToBookshelf && !$0.progressSavesSuspended && $0.sourceSwitchConflict == nil
+        }), externalReplacements.insert(oldID).inserted else { throw LANReadingError.conflict }
+        readers.forEach { $0.suspendProgressSaves() }
+        defer {
+            externalReplacements.remove(oldID)
+            activeReaders().forEach { $0.resumeProgressSaves() }
+        }
+        for reader in readers { try await reader.progressSaveGate.waitUntilDrained() }
+        try Task.checkCancellation()
+        let result = try await commit()
+        if result.didReplaceBookshelfEntry && result.targetBookID != oldID {
+            for reader in activeReaders() {
+                reader.stopAutoSave()
+                reader.cancelReaderLoads()
+                reader.isPersistedBookshelfEntry = false
+                reader.retiredByExternalSourceSwitch = true
+            }
+        }
+        return result
     }
 
     private func resumeProgressSaves() {

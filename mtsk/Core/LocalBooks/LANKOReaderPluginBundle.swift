@@ -2083,6 +2083,26 @@ function HJMY:openBookOfflineFallback(book_id, state)
     self:renderAndOpenChapter(book_id, state, ch, "offset", tonumber(state.offset) or 0, false)
 end
 
+-- Chapter files are indexed by position. Keep offline progress, but never reuse
+-- a positional cache after the phone publishes a different chapter sequence.
+function HJMY:invalidateChangedCatalog(book_id, state, chapters, revision, force_refresh)
+    local old = state and state.chapters
+    local changed = force_refresh or not old or #old ~= #chapters
+        or (state.catalog_revision or "") ~= (revision or "")
+    if not changed then
+        for i, title in ipairs(chapters) do
+            if old[i] ~= title then
+                changed = true
+                break
+            end
+        end
+    end
+    if changed then
+        self.prefetch:cancel_prefetch()
+        self.cache:prune_window(book_id, -999, 0, 0)
+    end
+end
+
 function HJMY:openBookFromRemote(book, force_refresh)
     local base_url = self:getServerURL()
     if not base_url then
@@ -2121,7 +2141,9 @@ function HJMY:openBookFromRemote(book, force_refresh)
     local remote_fraction = math.max(0, math.min(1, tonumber(resume.fraction) or 0))
     local remote_rev = tostring(cat.progressRevision or "")
 
+    self:invalidateChangedCatalog(book_id, existing_state, chapters, cat.catalogRevision, force_refresh)
     local new_state = {
+        catalog_revision = cat.catalogRevision,
         book_id = book_id,
         title = tostring(cat.title or book.title or "未命名"),
         author = tostring(cat.author or book.author or ""),
@@ -2393,6 +2415,7 @@ function HJMY:executeSourceSwitch(candidate, overwrite)
 
     local new_state = {
         book_id = new_book_id,
+        catalog_revision = res.catalogRevision,
         title = tostring(res.title or s.state.title or "未命名"),
         author = tostring(res.author or s.state.author or ""),
         kind = "online",
@@ -3479,6 +3502,8 @@ function HJMY:promptConflictDialog(cat, allow_force_push)
         end,
         ok_callback = function()
             s.conflict_open = false
+            self:invalidateChangedCatalog(s.book_id, s.state, chapters, cat.catalogRevision)
+            s.state.catalog_revision = cat.catalogRevision
             s.state.chapters = chapters
             s.state.base_revision = remote_rev
             s.state.pending_sync = false

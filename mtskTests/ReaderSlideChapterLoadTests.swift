@@ -645,7 +645,7 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
 
     // MARK: - Batch 6 (6A / 6B)
 
-    func testBoundaryPanCooldownCancelAndDynamicPrefetchArrival() {
+    func testBoundaryPanCooldownCancelAndDynamicPrefetchArrival() async {
         let container = makeContainer()
         let delegate = ChapterEdgeDelegate()
         container.pageDelegate = delegate
@@ -655,7 +655,7 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
             if chapter == 0, page == 2 { landed.fulfill() }
         }
         container.setChapterPages(models: models(chapter: 0, count: 3), chapterIndex: 0, initialPageIndex: 2, animated: false)
-        wait(for: [landed], timeout: 5)
+        await fulfillment(of: [landed], timeout: 5)
         delegate.onReport = nil
 
         let pan = MockPageTurnPanGestureRecognizer()
@@ -680,9 +680,10 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
         XCTAssertTrue(container.needsAdjacentBoundaryRefresh)
         pan.state = .cancelled
         container.handleBoundaryPan(pan)
-        let flushed = expectation(description: "boundary refresh flushed after cancel")
-        DispatchQueue.main.async { flushed.fulfill() }
-        wait(for: [flushed], timeout: 2)
+        // Yield the main actor to the queued UIKit boundary refresh before checking its result.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
         XCTAssertFalse(container.needsAdjacentBoundaryRefresh)
         XCTAssertEqual(nextCount, 1)
         XCTAssertEqual(container.currentChapterIndex, 0)

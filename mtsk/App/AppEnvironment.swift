@@ -22,6 +22,18 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
     let chapterTitle: String
     let textOffset: Int
 
+    var chapterURL: String = ""
+
+    func resolveChapter(in chapters: [ChapterItem]) -> ChapterItem? {
+        if !chapterURL.isEmpty {
+            let matches = chapters.filter { !$0.isVolume && $0.url == chapterURL }
+            return matches.count == 1 ? matches[0] : nil
+        }
+        // Older notifications use the visible LAN catalog, which omits volume headings.
+        let visible = LANOnlineReading.visibleChapters(from: chapters)
+        return visible.indices.contains(chapterIndex) ? visible[chapterIndex] : nil
+    }
+
     var displayChapterTitle: String {
         let trimmed = chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "第 \(chapterIndex + 1) 章" : trimmed
@@ -31,6 +43,7 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
     private static let isLocalKey = "isLocal"
     private static let chapterIndexKey = "chapterIndex"
     private static let chapterTitleKey = "chapterTitle"
+    private static let chapterURLKey = "chapterURL"
     private static let textOffsetKey = "textOffset"
 
     static func post(_ event: LANExternalProgressSyncEvent, center: NotificationCenter = .default) {
@@ -42,6 +55,7 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
                 isLocalKey: event.isLocal,
                 chapterIndexKey: event.chapterIndex,
                 chapterTitleKey: event.chapterTitle,
+                chapterURLKey: event.chapterURL,
                 textOffsetKey: event.textOffset
             ]
         )
@@ -61,7 +75,8 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
             isLocal: isLocal,
             chapterIndex: chapterIndex,
             chapterTitle: userInfo[chapterTitleKey] as? String ?? "",
-            textOffset: max(0, textOffset)
+            textOffset: max(0, textOffset),
+            chapterURL: userInfo[chapterURLKey] as? String ?? ""
         )
     }
 }

@@ -170,6 +170,11 @@ final class LANOnlineReading {
         throw LANReadingError.uncached
     }
 
+    /// Detect reordering even if consecutive chapters have identical titles, without sharing source URLs.
+    nonisolated static func catalogRevision(_ chapters: [ChapterItem]) -> String {
+        LANReadingContent.digest(chapters.map { "\($0.url.utf8.count):\($0.url)" }.joined())
+    }
+
     nonisolated static func visibleChapters(from raw: [ChapterItem]) -> [ChapterItem] {
         ReaderCatalogOrder.normalize(raw).filter { !$0.isVolume && !$0.url.isEmpty && !$0.title.isEmpty }
     }
@@ -595,7 +600,8 @@ final class LANOnlineReading {
                     isLocal: false,
                     chapterIndex: index,
                     chapterTitle: chapterTitle,
-                    textOffset: nativeOffset
+                    textOffset: nativeOffset,
+                    chapterURL: chapterURL
                 )
             )
             return SavedProgress(revision: Self.revision(entry), updatedAt: entry.updatedAt)
@@ -667,7 +673,8 @@ final class LANOnlineReading {
         opened: Opened?,
         candidate: AlternativeSource,
         currentChapterIndex: Int?,
-        overwriteTarget: Bool
+        overwriteTarget: Bool,
+        permit: LANReadPermit
     ) async throws -> SourceSwitchCommitOutcome {
         guard let switchSource, let commitSourceSwitch else {
             throw LANReadingError.unavailable
@@ -718,6 +725,13 @@ final class LANOnlineReading {
             expectedSourceType: "text"
         )
 
+        try Task.checkCancellation()
+        guard permit.active else { throw LANReadingError.expired }
+        let visibleChapters = Self.visibleChapters(from: prepared.targetChapters)
+        guard !visibleChapters.isEmpty else {
+            throw LANReadingError.unavailable
+        }
+
         let request = SourceSwitchCommitRequest(
             previousBookID: summary.bookID,
             previousProgress: currentProgress,
@@ -729,7 +743,18 @@ final class LANOnlineReading {
 
         let commitResult: SourceSwitchCommitResult
         do {
-            commitResult = try await commitSourceSwitch.execute(request: request)
+            commitResult = try await ReaderStore.withExternalSourceSwitch(from: summary.bookID) {
+                // The native reader may have advanced while the target was being prepared.
+                guard let latest = try await progress.fetch(bookID: summary.bookID),
+                      Self.revision(latest) == Self.revision(currentProgress) else {
+                    throw LANReadingError.conflict
+                }
+                try Task.checkCancellation()
+                guard permit.active else { throw LANReadingError.expired }
+                return try await LANReadPermit.$sourceSwitch.withValue(permit) {
+                    try await commitSourceSwitch.execute(request: request)
+                }
+            }
         } catch SourceSwitchCommitError.targetAlreadyExists(let targetBookID) {
             let existing = try? await progress.fetch(bookID: targetBookID)
             throw SourceSwitchConflictError(
@@ -737,11 +762,6 @@ final class LANOnlineReading {
                 targetSourceName: candidate.sourceName,
                 existingChapterTitle: existing?.chapterTitle
             )
-        }
-
-        let visibleChapters = Self.visibleChapters(from: prepared.targetChapters)
-        guard !visibleChapters.isEmpty else {
-            throw LANReadingError.unavailable
         }
 
         let mappedIndex: Int

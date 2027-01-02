@@ -23,6 +23,8 @@ final class LANKOReaderPluginBundleTests: XCTestCase {
         XCTAssertTrue(mainLua.contains("reloadDocument"))
         XCTAssertTrue(mainLua.contains("showSourceSwitchFlow"))
         XCTAssertTrue(mainLua.contains("migrate_book_sdr"))
+        XCTAssertTrue(mainLua.contains("self:invalidateChangedCatalog(book_id, existing_state, chapters, cat.catalogRevision, force_refresh)"))
+        XCTAssertTrue(mainLua.contains("self:invalidateChangedCatalog(s.book_id, s.state, chapters, cat.catalogRevision)"))
         XCTAssertTrue(mainLua.contains("sync_progress_async"))
         XCTAssertTrue(mainLua.contains("checkAndUpdatePlugin"))
         XCTAssertTrue(mainLua.contains("promptCatalogJumpDialog"))

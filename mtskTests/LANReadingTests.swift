@@ -38,6 +38,48 @@ struct LANReadingTests {
         #expect(content.revision != LANReadingContent(text: "过滤后的正文", identity: "另一本").revision)
     }
 
+    @Test func revokedLANPermitPreventsQueuedSourceMigration() async throws {
+        let database = Database(filename: "lan-switch-\(UUID().uuidString).sqlite")
+        let progress = SQLiteProgressRepository(database: database)
+        let original = makeOnlineProgress(
+            bookID: "old", chapterIndex: 2, chapterURL: "https://example.com/ch3",
+            chapterTitle: "第三章", textOffset: 120, updatedAt: Date(timeIntervalSince1970: 2000)
+        )
+        try await progress.saveReplacingNewer(original)
+        let permit = LANReadPermit()
+        try await LANReadPermit.$sourceSwitch.withValue(permit) {
+            permit.revoke()
+            do {
+                try await database.executeGuardedReplaceMigration(
+                    targetBookID: "new", requireTargetNotBookshelf: false,
+                    statements: [SQLiteStatement("DELETE FROM reading_progress WHERE book_id = ?;", bindings: [.text("old")])]
+                )
+                Issue.record("停止共享后仍提交了换源")
+            } catch let error as LANReadingError {
+                #expect(error == .expired)
+            }
+        }
+        let stored = try await progress.fetch(bookID: "old")
+        #expect(stored?.chapterURL == original.chapterURL)
+        #expect(LANReadPermit.sourceSwitch == nil)
+    }
+
+    @Test func onlineSyncResolvesStableChapterAcrossVolumeRowsAndReordering() throws {
+        let volume = ChapterItem(sourceID: "s", title: "卷一", url: "", index: 0, isVolume: true)
+        let first = ChapterItem(sourceID: "s", title: "一", url: "/1", index: 1)
+        let second = ChapterItem(sourceID: "s", title: "二", url: "/2", index: 2)
+        var event = LANExternalProgressSyncEvent(
+            bookID: "book", isLocal: false, chapterIndex: 1, chapterTitle: "二", textOffset: 44
+        )
+        #expect(event.resolveChapter(in: [volume, first, second]) == second)
+        event.chapterURL = second.url
+        #expect(event.resolveChapter(in: [volume, first, second]) == second)
+        #expect(event.resolveChapter(in: [second, first]) == second)
+        #expect(event.resolveChapter(in: [volume, first]) == nil)
+        #expect(event.resolveChapter(in: [second, second]) == nil)
+        #expect(LANOnlineReading.catalogRevision([first, second]) != LANOnlineReading.catalogRevision([second, first]))
+    }
+
     @Test func permitRevocationIsSerializedWithCommit() throws {
         let permit = LANReadPermit()
         let committed = try permit.withActive { 42 }

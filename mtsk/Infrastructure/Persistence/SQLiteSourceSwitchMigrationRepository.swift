@@ -153,6 +153,10 @@ actor SQLiteSourceSwitchMigrationRepository: SourceSwitchMigrationRepositoryProt
             case .targetBlockedByBookshelf(let bookID):
                 throw SourceSwitchCommitError.targetAlreadyExists(bookID)
             }
+        } catch let error as LANReadingError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             let message = error.localizedDescription
             if message.localizedCaseInsensitiveContains("UNIQUE constraint")
