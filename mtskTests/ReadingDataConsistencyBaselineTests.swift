@@ -1861,6 +1861,7 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
     /// 1) 首次冷库（尚无完成标记）先完成 critical，再由外部恢复插入脏 ID，随后 execute 必须识别代次变更并重新扫描修复，不得消费旧交接直接标完成；
     /// 2) 最后一次扫描完成后、写入完成标记前的间隙若发生外部写入，原子代次校验必须拒绝落标记，且下一次启动自动重扫自愈；
     /// 3) critical 扫描期间发生外部写入（saveReplacingNewer）同样导致代次递增，execute 必须放弃旧交接并修复脏行。
+    @MainActor
     func testB16ProgressSanitizeGenerationGuardAcrossHandoffAndMarkerCommitGap() async throws {
         let t100 = Date(timeIntervalSince1970: 1_736_075_100)
 
