@@ -1885,6 +1885,229 @@ final class ReadingDataConsistencyBaselineTests: XCTestCase {
         await database.closeForAppReset()
     }
 
+    // MARK: - B17 (D05): 阅读足迹按受影响书籍增量刷新（零全量三表重载 + 与强制重载逐 ID 一致）
+
+    @MainActor
+    func testB17ReadingHistoryIncrementalRefreshHandlesCoalescingMultiBookReclassifyFailureAndParityWithFullLoad() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b17-history-incremental")
+        defer { cleanup() }
+
+        let tempLocalRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("b17-local-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempLocalRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempLocalRoot) }
+
+        let baseProgressRepo = SQLiteProgressRepository(database: database)
+        let extraRepo = SQLiteBookExtraRepository(database: database)
+        let spyHistoryRepo = CountingReadingHistoryRepo(base: baseProgressRepo)
+        let t0 = Date(timeIntervalSince1970: 1_736_100_000)
+
+        // 预置 50 本在线足迹（含在架、试读、自定义书名）+ 1 本本地已读书
+        for idx in 0..<50 {
+            let bookID = "src::https://fixture.invalid/history/book-\(idx)"
+            try await baseProgressRepo.save(ReadingProgressEntry(
+                bookID: bookID,
+                bookTitle: "足迹书 \(idx)",
+                author: "作者 \(idx)",
+                coverURL: "",
+                coverLocalPath: "",
+                chapterURL: "https://fixture.invalid/history/book-\(idx)/ch-1",
+                chapterTitle: "第一章",
+                offset: 0,
+                createdAt: t0,
+                updatedAt: t0.addingTimeInterval(Double(idx)),
+                locator: nil,
+                isInBookshelf: idx % 2 == 0
+            ))
+        }
+        let bookA = "src::https://fixture.invalid/history/book-1" // 试读
+        let bookB = "src::https://fixture.invalid/history/book-2" // 在架
+        let bookC = "src::https://fixture.invalid/history/book-3" // 试读
+        let bookDemoted = "src::https://fixture.invalid/history/book-4" // 原在架，移出后留试读
+        let bookDeleted = "src::https://fixture.invalid/history/book-5" // 完全删除
+
+        try await extraRepo.save(BookExtraEntry(
+            bookID: bookB,
+            extraJSON: #"{"customTitle":"自定义书名乙"}"#
+        ))
+
+        let localID = String(repeating: "f", count: 64)
+        let localBook = LocalBook(
+            id: localID,
+            title: "本地足迹书",
+            author: "本地作者",
+            format: .txt,
+            chapters: [
+                LocalBook.Chapter(path: "c1", title: "第一章"),
+                LocalBook.Chapter(path: "c2", title: "第二章")
+            ],
+            navigation: [],
+            coverPath: nil,
+            importedAt: t0,
+            chapterIndex: 0,
+            progression: 0.2,
+            lastReadAt: t0.addingTimeInterval(10)
+        )
+        try JSONEncoder().encode([localBook]).write(
+            to: tempLocalRoot.appendingPathComponent("library.json"),
+            options: .atomic
+        )
+        let localLibrary = LocalBookLibrary(rootURL: tempLocalRoot)
+        await localLibrary.load()
+
+        let vm = ReadingHistoryViewModel(
+            progressRepository: spyHistoryRepo,
+            sourceRepository: nil,
+            localBookLibrary: localLibrary,
+            nowProvider: { t0.addingTimeInterval(5_000) }
+        )
+
+        // 1. 首次全量加载
+        await vm.load()
+        let fullCountAfterInit = await spyHistoryRepo.fetchAllProgressCount
+        XCTAssertEqual(fullCountAfterInit, 1)
+        XCTAssertEqual(vm.items.count, 51)
+        XCTAssertEqual(vm.items.first { $0.onlineBookID == bookB }?.title, "自定义书名乙")
+
+        // 2. 连续更新同一本 A（3 次）+ 交替更新 B（2 次）：150ms 合并为 1 次批量增量查询，0 次全量重载。
+        try await baseProgressRepo.save(ReadingProgressEntry(
+            bookID: bookA,
+            bookTitle: "足迹书 1",
+            author: "作者 1",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/history/book-1/ch-9",
+            chapterTitle: "第九章 新进度甲",
+            offset: 0.5,
+            createdAt: t0,
+            updatedAt: t0.addingTimeInterval(1_000),
+            locator: nil,
+            isInBookshelf: false
+        ))
+        try await baseProgressRepo.save(ReadingProgressEntry(
+            bookID: bookB,
+            bookTitle: "足迹书 2",
+            author: "作者 2",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/history/book-2/ch-6",
+            chapterTitle: "第六章 新进度乙",
+            offset: 0.3,
+            createdAt: t0,
+            updatedAt: t0.addingTimeInterval(900),
+            locator: nil,
+            isInBookshelf: true
+        ))
+
+        vm.requestChange(.progressUpdated(bookID: bookA))
+        vm.requestChange(.progressUpdated(bookID: bookB))
+        vm.requestChange(.progressUpdated(bookID: bookA))
+        vm.requestChange(.progressUpdated(bookID: bookB))
+        vm.requestChange(.progressUpdated(bookID: bookA))
+        try await Task.sleep(nanoseconds: ReadingHistoryViewModel.reloadCoalescingNanoseconds + 120_000_000)
+
+        let fullAfterCoalesced = await spyHistoryRepo.fetchAllProgressCount
+        let batchCallsAfterCoalesced = await spyHistoryRepo.fetchProgressByIDsCalls
+        XCTAssertEqual(fullAfterCoalesced, 1, "单书/双书更新事件不得触发全量三表查询")
+        XCTAssertEqual(batchCallsAfterCoalesced.count, 1, "合并窗口内的多条事件应合为单次按 ID 批量查询")
+        XCTAssertEqual(Set(batchCallsAfterCoalesced.first ?? []), [bookA, bookB])
+        XCTAssertEqual(vm.items.first?.onlineBookID, bookA)
+        XCTAssertTrue(vm.items.first?.progressSummary.contains("第九章 新进度甲") == true)
+        XCTAssertEqual(vm.items[1].onlineBookID, bookB)
+        XCTAssertEqual(vm.items[1].title, "自定义书名乙")
+
+        // 3. 足迹入架（addToBookshelf）走增量：0 次全量重载，立即翻正 isInBookshelf。
+        let itemA = try XCTUnwrap(vm.items.first { $0.onlineBookID == bookA })
+        XCTAssertFalse(itemA.isInBookshelf)
+        await vm.addToBookshelf(itemA)
+        let fullAfterPromote = await spyHistoryRepo.fetchAllProgressCount
+        XCTAssertEqual(fullAfterPromote, 1)
+        XCTAssertEqual(vm.items.first { $0.onlineBookID == bookA }?.isInBookshelf, true)
+
+        // 4. .bookRemoved 重查分流：仍存试读行则降级为未入架足迹；库内已无记录则移除。
+        try await baseProgressRepo.saveReplacingNewer(ReadingProgressEntry(
+            bookID: bookDemoted,
+            bookTitle: "足迹书 4",
+            author: "作者 4",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/history/book-4/ch-2",
+            chapterTitle: "第二章 仍留试读",
+            offset: 0,
+            createdAt: t0,
+            updatedAt: t0.addingTimeInterval(850),
+            locator: nil,
+            isInBookshelf: false
+        ))
+        try await baseProgressRepo.remove(bookID: bookDeleted)
+        vm.requestChange(.bookRemoved(bookID: bookDemoted))
+        vm.requestChange(.bookRemoved(bookID: bookDeleted))
+        try await Task.sleep(nanoseconds: ReadingHistoryViewModel.reloadCoalescingNanoseconds + 120_000_000)
+
+        let fullAfterRemoval = await spyHistoryRepo.fetchAllProgressCount
+        XCTAssertEqual(fullAfterRemoval, 1)
+        XCTAssertEqual(vm.items.first { $0.onlineBookID == bookDemoted }?.isInBookshelf, false)
+        XCTAssertNil(vm.items.first { $0.onlineBookID == bookDeleted })
+
+        // 5. 增量查询失败时保留旧行，绝不误判为删除。
+        await spyHistoryRepo.setFailNextIncrementalFetch(true)
+        await vm.refreshOnlineBooks(bookIDs: [bookA])
+        XCTAssertNotNil(vm.items.first { $0.onlineBookID == bookA }, "增量查询失败必须保留旧行")
+
+        // 6. 本地书进度更新广播：零在线 SQLite 查询，仅刷新本地书并重排。
+        let batchCountBeforeLocal = await spyHistoryRepo.fetchProgressByIDsCalls.count
+        var updatedLocal = localBook
+        updatedLocal.chapterIndex = 1
+        updatedLocal.progression = 0.6
+        updatedLocal.lastReadAt = t0.addingTimeInterval(2_000)
+        try JSONEncoder().encode([updatedLocal]).write(
+            to: tempLocalRoot.appendingPathComponent("library.json"),
+            options: .atomic
+        )
+        await localLibrary.load()
+        vm.requestChange(.progressUpdated(bookID: localID))
+        try await Task.sleep(nanoseconds: ReadingHistoryViewModel.reloadCoalescingNanoseconds + 120_000_000)
+
+        let fullAfterLocal = await spyHistoryRepo.fetchAllProgressCount
+        let batchCountAfterLocal = await spyHistoryRepo.fetchProgressByIDsCalls.count
+        XCTAssertEqual(fullAfterLocal, 1)
+        XCTAssertEqual(batchCountAfterLocal, batchCountBeforeLocal, "本地书更新不应触发在线 SQLite 查询")
+        XCTAssertEqual(vm.items.first?.localBookID, localID)
+
+        // 7. 全量加载期间收到新事件不丢失，并在收尾补刷后与强制全量重载逐 ID 完全一致。
+        await spyHistoryRepo.pauseNextFullLoad()
+        let loadTask = Task { await vm.load() }
+        await spyHistoryRepo.waitUntilFullLoadPaused()
+
+        try await baseProgressRepo.save(ReadingProgressEntry(
+            bookID: bookC,
+            bookTitle: "足迹书 3",
+            author: "作者 3",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/history/book-3/ch-12",
+            chapterTitle: "第十二章 加载期并发更新",
+            offset: 0,
+            createdAt: t0,
+            updatedAt: t0.addingTimeInterval(3_000),
+            locator: nil,
+            isInBookshelf: false
+        ))
+        vm.requestChange(.progressUpdated(bookID: bookC))
+        await spyHistoryRepo.resumePausedFullLoad()
+        await loadTask.value
+        try await Task.sleep(nanoseconds: ReadingHistoryViewModel.reloadCoalescingNanoseconds + 120_000_000)
+
+        XCTAssertEqual(vm.items.first?.onlineBookID, bookC)
+        XCTAssertTrue(vm.items.first?.progressSummary.contains("第十二章 加载期并发更新") == true)
+
+        let incrementalSnapshot = vm.items
+        await vm.load()
+        XCTAssertEqual(incrementalSnapshot, vm.items, "增量刷新结果必须与强制全量重载逐条逐字段完全一致")
+
+        await database.closeForAppReset()
+    }
+
     // MARK: - Helpers
 
     private func makeTempDatabase(prefix: String) throws -> (Database, () -> Void) {
@@ -2318,5 +2541,164 @@ private actor SpiedCacheMaintenanceRepo: CacheMaintenanceRepositoryProtocol {
 
     func count() async throws -> Int {
         try await base.count()
+    }
+}
+
+private actor CountingReadingHistoryRepo: ReadingHistoryRepositoryProtocol {
+    private let base: any ReadingHistoryRepositoryProtocol
+    private(set) var fetchAllProgressCount = 0
+    private(set) var fetchProgressByIDsCalls: [[String]] = []
+    private var failNextIncrementalFetch = false
+    private var shouldPauseNextFullLoad = false
+    private var fullLoadPausedWaiter: CheckedContinuation<Void, Never>?
+    private var fullLoadResumeContinuation: CheckedContinuation<Void, Never>?
+    private var isFullLoadPaused = false
+
+    init(base: any ReadingHistoryRepositoryProtocol) {
+        self.base = base
+    }
+
+    func setFailNextIncrementalFetch(_ value: Bool) {
+        failNextIncrementalFetch = value
+    }
+
+    func pauseNextFullLoad() {
+        shouldPauseNextFullLoad = true
+        isFullLoadPaused = false
+    }
+
+    func waitUntilFullLoadPaused() async {
+        if isFullLoadPaused { return }
+        await withCheckedContinuation { continuation in
+            fullLoadPausedWaiter = continuation
+        }
+    }
+
+    func resumePausedFullLoad() {
+        isFullLoadPaused = false
+        if let continuation = fullLoadResumeContinuation {
+            fullLoadResumeContinuation = nil
+            continuation.resume()
+        }
+    }
+
+    func fetch(bookID: String) async throws -> ReadingProgressEntry? {
+        try await base.fetch(bookID: bookID)
+    }
+
+    func fetchAll(limit: Int) async throws -> [ReadingProgressEntry] {
+        try await base.fetchAll(limit: limit)
+    }
+
+    func fetchAllUnbounded() async throws -> [ReadingProgressEntry] {
+        try await base.fetchAllUnbounded()
+    }
+
+    func fetchProgressRepairScanRows() async throws -> [ProgressRepairScanRow] {
+        try await base.fetchProgressRepairScanRows()
+    }
+
+    func fetchAllProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
+        fetchAllProgressCount += 1
+        let snapshots = try await base.fetchAllProgress(limit: limit)
+        if shouldPauseNextFullLoad {
+            shouldPauseNextFullLoad = false
+            isFullLoadPaused = true
+            if let waiter = fullLoadPausedWaiter {
+                fullLoadPausedWaiter = nil
+                waiter.resume()
+            }
+            await withCheckedContinuation { continuation in
+                fullLoadResumeContinuation = continuation
+            }
+        }
+        return snapshots
+    }
+
+    func fetchProgress(bookIDs: [String]) async throws -> [BookshelfProgressSnapshot] {
+        fetchProgressByIDsCalls.append(bookIDs)
+        if failNextIncrementalFetch {
+            failNextIncrementalFetch = false
+            throw ReaderError.storageFailure("模拟足迹单书查询失败")
+        }
+        return try await base.fetchProgress(bookIDs: bookIDs)
+    }
+
+    func removeTrialFootprints(bookIDs: [String]) async throws -> Int {
+        try await base.removeTrialFootprints(bookIDs: bookIDs)
+    }
+
+    func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] {
+        try await base.fetchBookshelf(limit: limit)
+    }
+
+    func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
+        try await base.fetchBookshelfProgress(limit: limit)
+    }
+
+    func save(_ entry: ReadingProgressEntry) async throws {
+        try await base.save(entry)
+    }
+
+    func saveReturningOutcome(
+        _ entry: ReadingProgressEntry,
+        activeGroupIDOnFirstAdd: String?
+    ) async throws -> ProgressWriteOutcome {
+        try await base.saveReturningOutcome(entry, activeGroupIDOnFirstAdd: activeGroupIDOnFirstAdd)
+    }
+
+    func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws {
+        try await base.saveToBookshelf(entry, groupID: groupID)
+    }
+
+    func promoteToBookshelf(
+        _ seed: BookshelfPromotionSeed,
+        groupIntent: BookshelfGroupIntent,
+        ensureBookExtra: Bool
+    ) async throws -> BookshelfPromotionResult {
+        try await base.promoteToBookshelf(seed, groupIntent: groupIntent, ensureBookExtra: ensureBookExtra)
+    }
+
+    func syncFromReadAloud(_ listening: ReadAloudProgressEntry) async throws -> ReadAloudProgressSyncOutcome {
+        try await base.syncFromReadAloud(listening)
+    }
+
+    func applyProgressRepair(
+        originalBookID: String,
+        expectedOriginalUpdatedAt: Date,
+        repaired: ReadingProgressEntry
+    ) async throws -> ProgressRepairOutcome {
+        try await base.applyProgressRepair(
+            originalBookID: originalBookID,
+            expectedOriginalUpdatedAt: expectedOriginalUpdatedAt,
+            repaired: repaired
+        )
+    }
+
+    func mergeFromSelectiveBackup(
+        _ input: SelectiveBackupProgressMergeInput,
+        mode: SelectiveBackupProgressMergeMode
+    ) async throws -> SelectiveBackupProgressMergeOutcome {
+        try await base.mergeFromSelectiveBackup(input, mode: mode)
+    }
+
+    func saveReplacingNewer(_ entry: ReadingProgressEntry) async throws {
+        try await base.saveReplacingNewer(entry)
+    }
+
+    func remove(bookID: String) async throws {
+        try await base.remove(bookID: bookID)
+    }
+
+    func count() async throws -> Int {
+        try await base.count()
+    }
+
+    func countBookshelf() async throws -> Int {
+        try await base.countBookshelf()
+    }
+
+    func fetchAllBookIDs() async throws -> Set<String> {
+        try await base.fetchAllBookIDs()
     }
 }

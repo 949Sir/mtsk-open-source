@@ -530,7 +530,21 @@ extension ProgressRepositoryProtocol {
 
 protocol ReadingHistoryRepositoryProtocol: ProgressRepositoryProtocol {
     func fetchAllProgress(limit: Int) async throws -> [BookshelfProgressSnapshot]
+    /// 按书籍 ID 集合批量读取三表进度快照（含未入架试读足迹，不联查目录摘要，B17 / D05）。
+    func fetchProgress(bookIDs: [String]) async throws -> [BookshelfProgressSnapshot]
     func removeTrialFootprints(bookIDs: [String]) async throws -> Int
+}
+
+extension ReadingHistoryRepositoryProtocol {
+    func fetchProgress(bookIDs: [String]) async throws -> [BookshelfProgressSnapshot] {
+        var results: [BookshelfProgressSnapshot] = []
+        for bookID in Set(bookIDs) where !bookID.isEmpty {
+            if let entry = try await fetch(bookID: bookID) {
+                results.append(BookshelfProgressSnapshot(entry: entry, comic: nil))
+            }
+        }
+        return results
+    }
 }
 
 extension ProgressRepositoryProtocol {

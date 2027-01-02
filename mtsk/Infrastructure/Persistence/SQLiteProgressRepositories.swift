@@ -287,6 +287,31 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         try await fetchProgressSnapshots(bookshelfOnly: false, limit: limit)
     }
 
+    func fetchProgress(bookIDs: [String]) async throws -> [BookshelfProgressSnapshot] {
+        let uniqueIDs = Array(Set(bookIDs.filter { !$0.isEmpty }))
+        guard !uniqueIDs.isEmpty else { return [] }
+        var snapshots: [BookshelfProgressSnapshot] = []
+        snapshots.reserveCapacity(uniqueIDs.count)
+        for start in stride(from: 0, to: uniqueIDs.count, by: 500) {
+            let slice = uniqueIDs[start..<min(start + 500, uniqueIDs.count)]
+            let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            let rows = try await database.query(
+                """
+                SELECT \(Self.baseProgressSnapshotColumns)
+                FROM reading_progress p
+                LEFT JOIN comic_reading_progress c ON c.book_id = p.book_id
+                LEFT JOIN book_extra e ON e.book_id = p.book_id
+                WHERE p.id IN (\(placeholders));
+                """,
+                bindings: slice.map(SQLiteValue.text)
+            )
+            snapshots.append(contentsOf: rows.map {
+                Self.makeProgressSnapshot(from: $0, hasJoinedCatalogSummary: false)
+            })
+        }
+        return snapshots
+    }
+
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
         try await fetchProgressSnapshots(bookshelfOnly: true, limit: limit)
     }
