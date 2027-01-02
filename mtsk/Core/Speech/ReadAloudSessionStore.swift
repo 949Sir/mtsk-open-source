@@ -1668,6 +1668,8 @@ final class ReadAloudSessionStore: ObservableObject {
             let upcomingHead = prefetchPlan.segments
             let plannedIDs = Set(upcomingHead.map(\.id))
             let resolvedProfiles = candidateProfiles.filter { plannedIDs.contains($0.key) }
+            // 关闭预取 / 配额不允许音频预取时不进入钉键与调度，避免留下永远不会被消费的钉住键。
+            guard prefetchAudio, !Task.isCancelled else { return }
             let prefetchContext: (generation: UInt64, providers: [String: any TTSProvider])? = await MainActor.run { [weak self] in
                 guard let self,
                       !Task.isCancelled,
