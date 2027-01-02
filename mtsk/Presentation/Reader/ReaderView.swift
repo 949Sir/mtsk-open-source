@@ -326,7 +326,7 @@ private struct ReaderScreen: View {
     @State private var sourceSearchLaunchCoordinator = AlternativeSourceSearchLaunchCoordinator()
     @State private var isPreparingSourceSwitchSearch = false
     @State private var sourceSwitchingSourceID: String?
-    @State private var lanSyncJumpTask: Task<Void, Never>?
+    @State private var lanSyncCoordinator = LANExternalSyncCoordinator()
     @State private var sourceSwitchCancellationMessage = "已取消换源"
     @State private var sourceToastScope: UUID?
     @State private var sourceToastScopeKey: String?
@@ -1194,14 +1194,16 @@ private struct ReaderScreen: View {
             sourceSwitchTask = nil
             cancelSourceSwitchSearchLaunch(cancelRunningSearch: true)
             sourceSwitchingSourceID = nil
-            lanSyncJumpTask?.cancel()
-            lanSyncJumpTask = nil
+            let wasApplyingLANSync = lanSyncCoordinator.isApplyingExternalSync
+            lanSyncCoordinator.cancelAll()
             speechFollowTask?.cancel()
             speechFollowTask = nil
             speechFollowTargetChapterIndex = nil
             updateSourceToastScope(nil)
             // PR-D：全局听书不再随页面消失停止；终止权只属于用户主动关闭/播完/数据失效
-            flushVisibleProgressInBackground(reason: "disappear", notifyBookshelf: true)
+            if !wasApplyingLANSync {
+                flushVisibleProgressInBackground(reason: "disappear", notifyBookshelf: true)
+            }
             viewModel.stopAutoSave()
             brightnessController.deactivate()
             #if canImport(UIKit)
@@ -1371,7 +1373,7 @@ private struct ReaderScreen: View {
         }
         .readerOnChange(of: viewModel.retiredByExternalSourceSwitch) { retired in
             guard retired else { return }
-            lanSyncJumpTask?.cancel()
+            lanSyncCoordinator.cancelAll()
             exitReader(reason: "lan-source-switch", emitHaptic: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: .lanReadingProgressDidSync)) { notification in
@@ -4548,51 +4550,92 @@ private struct ReaderScreen: View {
               !didRequestReaderExit else {
             return
         }
-        let targetChapter = event.resolveChapter(in: viewModel.chapters)
-        let isSameChapter = targetChapter?.id == viewModel.currentChapter.id
-        if isSameChapter, abs(currentPageLocation.textOffset - event.textOffset) <= 16 {
+        let initialResolution = LANOnlineChapterSyncResolver.resolve(
+            event: event,
+            currentChapter: viewModel.currentChapter,
+            chapters: viewModel.chapters
+        )
+        if case .sameChapter = initialResolution,
+           abs(currentPageLocation.textOffset - event.textOffset) <= 16 {
             return
         }
         // 丢弃本机内存尚未落盘的旧章/旧页确认快照，避免中途退出或切后台反写覆盖电纸书新进度。
         viewModel.cancelPendingDebouncedProgressSave()
         scrollRuntime.progressCommitGate.resetForChapterSwitch()
         let summary = event.displayChapterTitle
-        if readerSpeechPosition != nil || viewModel.isSwitchingSource {
+        if case .sourceMismatch = initialResolution {
+            lanSyncCoordinator.cancelAll()
             Task { @MainActor in
                 await showToast("电纸书已同步进度：\(summary)")
             }
             return
         }
-        lanSyncJumpTask?.cancel()
+        if readerSpeechPosition != nil || viewModel.isSwitchingSource {
+            lanSyncCoordinator.cancelAll()
+            Task { @MainActor in
+                await showToast("电纸书已同步进度：\(summary)")
+            }
+            return
+        }
         let bookID = viewModel.bookID
-        lanSyncJumpTask = Task { @MainActor in
-            defer { lanSyncJumpTask = nil }
+        lanSyncCoordinator.schedule { isCurrent in
             autoReadSession.pause()
             slideLoad.pending = nil
             pendingJumpToLastPage = false
 
-            if !isSameChapter {
-                guard let chapter = targetChapter else {
-                    await showToast("电纸书已同步进度：\(summary)")
-                    return
-                }
-                let opened = await viewModel.jumpToChapter(chapter)
-                guard !Task.isCancelled, !didRequestReaderExit, viewModel.bookID == bookID else { return }
-                guard opened, viewModel.currentChapter.id == chapter.id else {
-                    await showToast("电纸书进度同步跳转失败，请手动切换至\(summary)")
-                    return
-                }
+            var resolution = LANOnlineChapterSyncResolver.resolve(
+                event: event,
+                currentChapter: viewModel.currentChapter,
+                chapters: viewModel.chapters
+            )
+            if case .needsCatalogRefresh = resolution {
+                let preferredURL = event.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                _ = await viewModel.refreshCatalogForExternalSync(
+                    preferredChapterURL: preferredURL.isEmpty ? nil : preferredURL,
+                    preferredChapterTitle: event.chapterTitle
+                )
+                guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID else { return }
+                resolution = LANOnlineChapterSyncResolver.resolve(
+                    event: event,
+                    currentChapter: viewModel.currentChapter,
+                    chapters: viewModel.chapters
+                )
             }
-            guard !Task.isCancelled, !didRequestReaderExit, viewModel.bookID == bookID,
+
+            switch resolution {
+            case .sameChapter:
+                break
+            case .jumpToChapter(let chapter):
+                let opened = await viewModel.jumpToChapter(chapter)
+                guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID else { return }
+                guard opened,
+                      viewModel.currentChapter.id == chapter.id
+                          || chapterURLMatches(viewModel.currentChapter.url, chapter.url) else {
+                    Task { @MainActor in
+                        await showToast("电纸书进度同步跳转失败，请手动切换至\(summary)")
+                    }
+                    return
+                }
+            case .needsCatalogRefresh, .sourceMismatch:
+                // 目录版本不一致且刷新后仍无法按稳定章节身份匹配：仅提示，不按章号错跳、不反写错误进度。
+                Task { @MainActor in
+                    await showToast("电纸书已同步进度：\(summary)")
+                }
+                return
+            }
+
+            guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID,
                   let content = viewModel.content else { return }
             if !isDisplayedContentReady(for: content) {
                 await updateReaderDisplayText()
             }
-            guard !Task.isCancelled, !didRequestReaderExit, viewModel.bookID == bookID else { return }
+            guard isCurrent(), !didRequestReaderExit, viewModel.bookID == bookID else { return }
             let text = displayedContent(from: content)
             let clamped = min(max(event.textOffset, 0), max(text.utf16.count - 1, 0))
             seekVisibleChapter(to: clamped)
-            await showToast("已同步电纸书进度：\(summary)")
+            Task { @MainActor in
+                await showToast("已同步电纸书进度：\(summary)")
+            }
         }
     }
 
@@ -4995,7 +5038,7 @@ private struct ReaderScreen: View {
             applyVisiblePageUIState(selection, confirmed: nil)
             return
         }
-        if pendingBookmarkJump != nil || textNavigation.pending != nil {
+        if pendingBookmarkJump != nil || textNavigation.pending != nil || lanSyncCoordinator.isApplyingExternalSync {
             applyVisiblePageUIState(selection, confirmed: nil)
             return
         }
@@ -5145,6 +5188,7 @@ private struct ReaderScreen: View {
         notifyBookshelf: Bool = false,
         protectInBackground: Bool = false
     ) {
+        guard !lanSyncCoordinator.isApplyingExternalSync else { return }
         guard let confirmed = scrollRuntime.progressCommitGate.selectionForFlush(), confirmed.bookID == viewModel.bookID else {
             return
         }

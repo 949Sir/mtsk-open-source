@@ -71,7 +71,7 @@ struct LocalBookReaderView: View {
     @State private var textOffset: Int?
     @State private var initialTextOffset: Int?
     @State private var jumpToLastPage = false
-    @State private var isApplyingLANExternalSync = false
+    @State private var lanSyncCoordinator = LANExternalSyncCoordinator()
     @State private var localBookmarks: [BookmarkEntry] = []
     @State private var loadedLocalBookmarksBookID: String?
     @State private var isWritingLocalBookmark = false
@@ -1057,6 +1057,7 @@ struct LocalBookReaderView: View {
             isCatalogInteractiveDismissing = false
             wallpaperActionTask?.cancel()
             // 离开阅读器不取消尚未完成的起播：与在线阅读器一致，后台继续由全局听书胶囊接管。
+            lanSyncCoordinator.cancelAll()
             speechJumpTask?.cancel()
             speechJumpTask = nil
             speechFollowTask?.cancel()
@@ -1365,16 +1366,16 @@ struct LocalBookReaderView: View {
         // 取消待落盘旧位置任务，避免把手机内存旧进度反写覆盖电纸书刚同步的新位置。
         progressSaveTask?.cancel()
         progressSaveTask = nil
+        speechJumpTask?.cancel()
+        speechJumpTask = nil
         let summary = event.displayChapterTitle
         if localSpeechPosition != nil {
+            lanSyncCoordinator.cancelAll()
             showReaderToast("电纸书已同步进度：\(summary)")
             return
         }
-        speechJumpTask?.cancel()
-        isApplyingLANExternalSync = true
         let bookID = book.id
-        speechJumpTask = Task { @MainActor in
-            defer { isApplyingLANExternalSync = false }
+        lanSyncCoordinator.schedule { isCurrent in
             autoReadSession.pause()
             jumpToLastPage = false
             let result = await paging.prepareChapter(
@@ -1383,7 +1384,7 @@ struct LocalBookReaderView: View {
                 transform: localTextTransform,
                 pdfDisplayMode: pdfDisplayMode
             )
-            guard !Task.isCancelled, book.id == bookID else { return }
+            guard isCurrent(), book.id == bookID else { return }
             guard case .ready = result else {
                 showReaderToast("电纸书进度同步跳转失败，请手动切换至\(summary)")
                 return
@@ -1402,6 +1403,7 @@ struct LocalBookReaderView: View {
             returnToSpeechPosition()
             return
         }
+        lanSyncCoordinator.cancelAll()
         speechJumpTask?.cancel()
         let bookID = annotationBookID
         let source = localSpeechSource
@@ -3896,11 +3898,13 @@ struct LocalBookReaderView: View {
             catalogWasRebuilt: catalogWasRebuilt,
             hasActiveCatalogJump: activeLocalCatalogJump != nil,
             hasBlockingError: loadingError != nil || paging.error != nil || webError != nil
-        ) && !isRestoringClampedScrollPosition && (book.format != .pdf || pdf != nil)
+        ) && !isRestoringClampedScrollPosition
+          && lanSyncCoordinator.canPersistLocalProgress
+          && (book.format != .pdf || pdf != nil)
     }
 
     /// 进度延时合并写：800ms 内有新位置就重新计时，只有停稳后才写一次（与在线节奏一致）。
-    /// 目录跳转尚未真正落页或处于章末截断恢复保护期间挂起写入，避免失败、取消或临时位置污染书架进度。
+    /// 目录跳转尚未真正落页、跨端进度同步进行中或处于章末截断恢复保护期间挂起写入，避免失败、取消或临时位置污染书架进度。
     private func scheduleProgressSave() {
         guard canPersistCurrentLocalProgress else { return }
         let key = progressSaveKey
@@ -3915,7 +3919,7 @@ struct LocalBookReaderView: View {
         progressSaveTask?.cancel()
         progressSaveTask = Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, lanSyncCoordinator.canPersistLocalProgress else { return }
             let saved = await library.saveProgress(
                 id: book.id,
                 chapter: savedChapter,
@@ -3954,6 +3958,7 @@ struct LocalBookReaderView: View {
     private func makeImmediateProgressSavePayload(
         readingUpdateSource: LastActualReadingUpdateSource?
     ) -> ImmediateProgressSavePayload? {
+        guard lanSyncCoordinator.canPersistLocalProgress else { return nil }
         let rollback = activeLocalCatalogJump?.rollbackPosition
         if rollback != nil {
             guard !catalogWasRebuilt, !awaitsInitialTargetConfirmation, (book.format != .pdf || pdf != nil) else {
@@ -4031,7 +4036,7 @@ struct LocalBookReaderView: View {
     /// 立即落盘：离场、切后台和退出阅读器时用（取消等待中的合并写，写完刷新书架进度）。
     /// 若存在未确认落页的目录跳转，写入跳转前的回滚位置，绝不保存未确认目标章。
     private func save(readingUpdateSource: LastActualReadingUpdateSource? = nil) {
-        guard !isApplyingLANExternalSync else { return }
+        guard lanSyncCoordinator.canPersistLocalProgress else { return }
         guard let payload = makeImmediateProgressSavePayload(readingUpdateSource: readingUpdateSource) else {
             return
         }

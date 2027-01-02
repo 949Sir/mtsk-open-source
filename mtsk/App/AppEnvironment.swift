@@ -23,6 +23,29 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
     let textOffset: Int
 
     var chapterURL: String = ""
+    /// 在线书已提交的书源 ID 与目录版本指纹（本地书为 `nil`）。
+    var sourceID: String? = nil
+    var catalogVersion: String? = nil
+
+    init(
+        bookID: String,
+        isLocal: Bool,
+        chapterIndex: Int,
+        chapterTitle: String,
+        textOffset: Int,
+        chapterURL: String = "",
+        sourceID: String? = nil,
+        catalogVersion: String? = nil
+    ) {
+        self.bookID = bookID
+        self.isLocal = isLocal
+        self.chapterIndex = chapterIndex
+        self.chapterTitle = chapterTitle
+        self.textOffset = textOffset
+        self.chapterURL = chapterURL
+        self.sourceID = Self.normalizedOptional(sourceID)
+        self.catalogVersion = Self.normalizedOptional(catalogVersion)
+    }
 
     func resolveChapter(in chapters: [ChapterItem]) -> ChapterItem? {
         if !chapterURL.isEmpty {
@@ -44,20 +67,32 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
     private static let chapterIndexKey = "chapterIndex"
     private static let chapterTitleKey = "chapterTitle"
     private static let chapterURLKey = "chapterURL"
+    private static let sourceIDKey = "sourceID"
+    private static let catalogVersionKey = "catalogVersion"
     private static let textOffsetKey = "textOffset"
 
+    private static func normalizedOptional(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     static func post(_ event: LANExternalProgressSyncEvent, center: NotificationCenter = .default) {
+        var userInfo: [AnyHashable: Any] = [
+            bookIDKey: event.bookID,
+            isLocalKey: event.isLocal,
+            chapterIndexKey: event.chapterIndex,
+            chapterTitleKey: event.chapterTitle,
+            chapterURLKey: event.chapterURL,
+            textOffsetKey: event.textOffset
+        ]
+        if let sourceID = event.sourceID { userInfo[sourceIDKey] = sourceID }
+        if let catalogVersion = event.catalogVersion { userInfo[catalogVersionKey] = catalogVersion }
         center.post(
             name: .lanReadingProgressDidSync,
             object: event.bookID,
-            userInfo: [
-                bookIDKey: event.bookID,
-                isLocalKey: event.isLocal,
-                chapterIndexKey: event.chapterIndex,
-                chapterTitleKey: event.chapterTitle,
-                chapterURLKey: event.chapterURL,
-                textOffsetKey: event.textOffset
-            ]
+            userInfo: userInfo
         )
     }
 
@@ -76,8 +111,140 @@ struct LANExternalProgressSyncEvent: Equatable, Sendable {
             chapterIndex: chapterIndex,
             chapterTitle: userInfo[chapterTitleKey] as? String ?? "",
             textOffset: max(0, textOffset),
-            chapterURL: userInfo[chapterURLKey] as? String ?? ""
+            chapterURL: userInfo[chapterURLKey] as? String ?? "",
+            sourceID: userInfo[sourceIDKey] as? String,
+            catalogVersion: userInfo[catalogVersionKey] as? String
         )
+    }
+}
+
+/// 跨端实时进度同步任务协调器（在线与本地阅读器共用）：
+/// 以单调递增 `generation` 与独立 `token` 保护任务句柄、`defer` 清理、落页确认及全部保存入口，
+/// 避免前一个已取消任务从暂停点恢复退出时无条件清空新任务句柄或提前解除保存拦截。
+@MainActor
+final class LANExternalSyncCoordinator {
+    private(set) var generation: UInt64 = 0
+    private var activeToken: UUID?
+    private var activeTask: Task<Void, Never>?
+
+    var isApplyingExternalSync: Bool { activeToken != nil }
+    var canPersistLocalProgress: Bool { !isApplyingExternalSync }
+
+    @discardableResult
+    func schedule(
+        _ operation: @escaping @MainActor (_ isCurrent: @escaping @MainActor () -> Bool) async -> Void
+    ) -> UUID {
+        activeTask?.cancel()
+        generation &+= 1
+        let expectedGeneration = generation
+        let token = UUID()
+        activeToken = token
+        let isCurrent: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled
+                && self.generation == expectedGeneration
+                && self.activeToken == token
+        }
+        activeTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.activeToken == token {
+                    self.activeToken = nil
+                    self.activeTask = nil
+                }
+            }
+            guard isCurrent() else { return }
+            await operation(isCurrent)
+        }
+        return token
+    }
+
+    func cancelAll() {
+        generation &+= 1
+        activeToken = nil
+        activeTask?.cancel()
+        activeTask = nil
+    }
+}
+
+/// 在线阅读器跨端同步的稳定章节身份与目录版本解析器：
+/// 复用 `LANOnlineReading.catalogRevision` 校验目录版本，优先按 `(sourceID, chapterURL)` 匹配，
+/// 防止两端目录增删或重排后按漂移下标错跳或误判同章。
+enum LANOnlineChapterSyncResolver {
+    enum Resolution: Equatable {
+        case sameChapter(ChapterItem)
+        case jumpToChapter(ChapterItem)
+        case needsCatalogRefresh
+        case sourceMismatch
+    }
+
+    nonisolated static func catalogVersion(for chapters: [ChapterItem]) -> String {
+        LANOnlineReading.catalogRevision(LANOnlineReading.visibleChapters(from: chapters))
+    }
+
+    static func resolve(
+        event: LANExternalProgressSyncEvent,
+        currentChapter: ChapterItem,
+        chapters: [ChapterItem]
+    ) -> Resolution {
+        if let eventSourceID = event.sourceID,
+           !currentChapter.sourceID.isEmpty,
+           eventSourceID != currentChapter.sourceID {
+            return .sourceMismatch
+        }
+
+        let trimmedURL = event.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty {
+            let sourceMatches: (ChapterItem) -> Bool = { chapter in
+                guard let eventSourceID = event.sourceID, !chapter.sourceID.isEmpty else { return true }
+                return chapter.sourceID == eventSourceID
+            }
+            if sourceMatches(currentChapter), chapterURLMatches(currentChapter.url, trimmedURL) {
+                return .sameChapter(currentChapter)
+            }
+            let candidates = chapters.filter {
+                !$0.isVolume && sourceMatches($0) && chapterURLMatches($0.url, trimmedURL)
+            }
+            if candidates.count == 1, let matched = candidates.first {
+                return matched.id == currentChapter.id ? .sameChapter(currentChapter) : .jumpToChapter(matched)
+            }
+            if candidates.count > 1 {
+                let normalizedEventTitle = normalizedBookMatchText(event.chapterTitle)
+                let titleMatches = normalizedEventTitle.isEmpty
+                    ? []
+                    : candidates.filter { normalizedBookMatchText($0.title) == normalizedEventTitle }
+                if titleMatches.count == 1, let matched = titleMatches.first {
+                    return matched.id == currentChapter.id ? .sameChapter(currentChapter) : .jumpToChapter(matched)
+                }
+                if let eventVersion = event.catalogVersion,
+                   eventVersion == catalogVersion(for: chapters) {
+                    let visible = LANOnlineReading.visibleChapters(from: chapters)
+                    if visible.indices.contains(event.chapterIndex),
+                       candidates.contains(where: { $0.id == visible[event.chapterIndex].id }) {
+                        let exact = visible[event.chapterIndex]
+                        return exact.id == currentChapter.id ? .sameChapter(currentChapter) : .jumpToChapter(exact)
+                    }
+                }
+                return .needsCatalogRefresh
+            }
+            return .needsCatalogRefresh
+        }
+
+        // 兼容未携带 chapterURL 的旧事件：若携带了目录版本且与本机不一致，不得盲信下标。
+        if let eventVersion = event.catalogVersion,
+           eventVersion != catalogVersion(for: chapters) {
+            return .needsCatalogRefresh
+        }
+        guard let indexed = event.resolveChapter(in: chapters) else {
+            return .needsCatalogRefresh
+        }
+        let normalizedEventTitle = normalizedBookMatchText(event.chapterTitle)
+        let normalizedIndexedTitle = normalizedBookMatchText(indexed.title)
+        if !normalizedEventTitle.isEmpty,
+           !normalizedIndexedTitle.isEmpty,
+           normalizedEventTitle != normalizedIndexedTitle {
+            return .needsCatalogRefresh
+        }
+        return indexed.id == currentChapter.id ? .sameChapter(currentChapter) : .jumpToChapter(indexed)
     }
 }
 

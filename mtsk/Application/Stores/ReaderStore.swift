@@ -2736,6 +2736,20 @@ final class ReaderStore: ObservableObject {
         chapterLoadGeneration == generation && !Task.isCancelled
     }
 
+    /// 供跨端实时进度同步在本地目录版本漂移或缺章时按需刷新目录，不改动当前位置也不写库。
+    @discardableResult
+    func refreshCatalogForExternalSync(
+        preferredChapterURL: String?,
+        preferredChapterTitle: String?
+    ) async -> Bool {
+        await syncChapterList(
+            preferredChapterURL: preferredChapterURL,
+            preferredChapterTitle: preferredChapterTitle,
+            forceRefresh: true,
+            reason: .readerRepair
+        )
+    }
+
     @discardableResult
     private func syncChapterList(
         preferredChapterURL: String?,
