@@ -114,12 +114,18 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
     private let database: Database
     private let didSave: (@MainActor @Sendable () -> Void)?
     private let didRemove: (@MainActor @Sendable () -> Void)?
+    private let activeGroupIDProvider: @Sendable () -> String?
 
-    init(database: Database, didSave: (@MainActor @Sendable () -> Void)? = nil,
-         didRemove: (@MainActor @Sendable () -> Void)? = nil) {
+    init(
+        database: Database,
+        didSave: (@MainActor @Sendable () -> Void)? = nil,
+        didRemove: (@MainActor @Sendable () -> Void)? = nil,
+        activeGroupIDProvider: @escaping @Sendable () -> String? = { nil }
+    ) {
         self.database = database
         self.didSave = didSave
         self.didRemove = didRemove
+        self.activeGroupIDProvider = activeGroupIDProvider
     }
 
     func fetch(bookID: String) async throws -> ReadingProgressEntry? {
@@ -369,34 +375,168 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
     }
 
     func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws {
-        let progress = makeProgressInsertStatement(from: entry)
-        let group = SQLiteBookExtraRepository.setGroupStatement(groupID, bookID: entry.bookID)
-        try await database.withTransaction { db in
-            try db.execute(progress.sql, bindings: progress.bindings)
-            try db.execute(group.sql, bindings: group.bindings)
-        }
-        await didSave?()
+        let seed = BookshelfPromotionSeed(
+            bookID: entry.bookID,
+            bookTitle: entry.bookTitle,
+            author: entry.author,
+            coverURL: entry.coverURL,
+            coverLocalPath: entry.coverLocalPath,
+            initialChapterURL: entry.chapterURL,
+            initialChapterTitle: entry.chapterTitle,
+            initialOffset: entry.offset,
+            initialLocator: entry.locator,
+            requestedAt: entry.updatedAt
+        )
+        let intent: BookshelfGroupIntent = {
+            if let trimmed = groupID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return .custom(trimmed)
+            }
+            return .primary
+        }()
+        _ = try await promoteToBookshelf(seed, groupIntent: intent, ensureBookExtra: false)
     }
 
     func save(_ entry: ReadingProgressEntry) async throws {
-        let activeGroupID = entry.isInBookshelf ? BookshelfCustomGroups.activeCustomGroupID() : nil
-        let shouldAssignActiveGroup: Bool
-        if activeGroupID != nil {
-            let existing = try await database.query(
-                "SELECT in_bookshelf FROM reading_progress WHERE id = ? LIMIT 1;",
+        _ = try await saveReturningOutcome(entry, activeGroupIDOnFirstAdd: nil)
+    }
+
+    func saveReturningOutcome(
+        _ entry: ReadingProgressEntry,
+        activeGroupIDOnFirstAdd: String? = nil
+    ) async throws -> ProgressWriteOutcome {
+        let fallbackGroupID = activeGroupIDOnFirstAdd ?? activeGroupIDProvider()
+        let outcome = try await database.withTransaction { db -> ProgressWriteOutcome in
+            let existingRows = try db.query(
+                "SELECT * FROM reading_progress WHERE id = ? LIMIT 1;",
                 bindings: [.text(entry.bookID)]
             )
-            shouldAssignActiveGroup = (existing.first?.optionalInteger("in_bookshelf") ?? 0) == 0
-        } else {
-            shouldAssignActiveGroup = false
+            let existingEntry = existingRows.first.map(Self.makeProgressEntry(from:))
+            let stmt = makeProgressInsertStatement(from: entry)
+            try db.execute(stmt.sql, bindings: stmt.bindings)
+            let changed = Int(try db.query("SELECT changes() AS n;").first?.integer("n") ?? 0)
+            guard changed > 0 else {
+                return .skippedStale(current: existingEntry ?? entry)
+            }
+            let wasInShelf = existingEntry?.isInBookshelf ?? false
+            if entry.isInBookshelf, !wasInShelf,
+               let groupID = fallbackGroupID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !groupID.isEmpty {
+                let group = Self.assignMissingGroup(groupID, bookID: entry.bookID)
+                try db.execute(group.sql, bindings: group.bindings)
+            }
+            let storedRows = try db.query(
+                "SELECT * FROM reading_progress WHERE id = ? LIMIT 1;",
+                bindings: [.text(entry.bookID)]
+            )
+            let stored = storedRows.first.map(Self.makeProgressEntry(from:)) ?? entry
+            return .saved(stored)
         }
-        let stmt = makeProgressInsertStatement(from: entry)
-        try await database.execute(stmt.sql, bindings: stmt.bindings)
-        if shouldAssignActiveGroup, let groupID = activeGroupID {
-            let group = Self.assignMissingGroup(groupID, bookID: entry.bookID)
-            try await database.execute(group.sql, bindings: group.bindings)
+        if case .saved = outcome {
+            await didSave?()
         }
-        await didSave?()
+        return outcome
+    }
+
+    func promoteToBookshelf(
+        _ seed: BookshelfPromotionSeed,
+        groupIntent: BookshelfGroupIntent = .inheritActiveOnFirstAdd(nil),
+        ensureBookExtra: Bool = false
+    ) async throws -> BookshelfPromotionResult {
+        let fallbackActiveGroup = activeGroupIDProvider()
+        let result = try await database.withTransaction { db -> BookshelfPromotionResult in
+            let existingRows = try db.query(
+                "SELECT * FROM reading_progress WHERE id = ? LIMIT 1;",
+                bindings: [.text(seed.bookID)]
+            )
+            let existing = existingRows.first.map(Self.makeProgressEntry(from:))
+            let wasAlreadyInBookshelf = existing?.isInBookshelf ?? false
+            if let existing, wasAlreadyInBookshelf,
+               case .inheritActiveOnFirstAdd = groupIntent,
+               !ensureBookExtra {
+                return BookshelfPromotionResult(
+                    entry: existing,
+                    wasAlreadyInBookshelf: true,
+                    didPersist: false
+                )
+            }
+            let targetEntry = existing.map { Self.mergedPromotedEntry(existing: $0, seed: seed) }
+                ?? Self.freshPromotedEntry(from: seed)
+            let progressStmt = makeProgressInsertStatement(from: targetEntry, policy: .restore)
+            try db.execute(progressStmt.sql, bindings: progressStmt.bindings)
+
+            switch groupIntent {
+            case .primary:
+                let groupStmt = SQLiteBookExtraRepository.setGroupStatement(nil, bookID: seed.bookID)
+                try db.execute(groupStmt.sql, bindings: groupStmt.bindings)
+            case .custom(let groupID):
+                let groupStmt = SQLiteBookExtraRepository.setGroupStatement(groupID, bookID: seed.bookID)
+                try db.execute(groupStmt.sql, bindings: groupStmt.bindings)
+            case .inheritActiveOnFirstAdd(let explicitGroupID):
+                if !wasAlreadyInBookshelf,
+                   let resolved = (explicitGroupID ?? fallbackActiveGroup)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !resolved.isEmpty {
+                    let groupStmt = Self.assignMissingGroup(resolved, bookID: seed.bookID)
+                    try db.execute(groupStmt.sql, bindings: groupStmt.bindings)
+                }
+            }
+
+            if ensureBookExtra {
+                try db.execute(
+                    """
+                    INSERT INTO book_extra (book_id, last_check_time) VALUES (?, ?)
+                    ON CONFLICT(book_id) DO UPDATE SET
+                        last_check_time = CASE
+                            WHEN book_extra.last_check_time <= 0 THEN excluded.last_check_time
+                            ELSE book_extra.last_check_time
+                        END;
+                    """,
+                    bindings: [.text(seed.bookID), .double(seed.requestedAt.timeIntervalSince1970)]
+                )
+            }
+
+            return BookshelfPromotionResult(
+                entry: targetEntry,
+                wasAlreadyInBookshelf: wasAlreadyInBookshelf,
+                didPersist: true
+            )
+        }
+        if result.didPersist {
+            await didSave?()
+        }
+        return result
+    }
+
+    func syncFromReadAloud(_ listening: ReadAloudProgressEntry) async throws -> ReadAloudProgressSyncOutcome {
+        guard !listening.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .skipped
+        }
+        let outcome = try await database.withTransaction { db -> ReadAloudProgressSyncOutcome in
+            let tombstones = try db.query(
+                "SELECT 1 AS hit FROM read_aloud_tombstones WHERE book_id = ? LIMIT 1;",
+                bindings: [.text(listening.bookID)]
+            )
+            if !tombstones.isEmpty {
+                return .skipped
+            }
+            let rows = try db.query(
+                "SELECT * FROM reading_progress WHERE id = ? LIMIT 1;",
+                bindings: [.text(listening.bookID)]
+            )
+            guard let row = rows.first else {
+                return .skipped
+            }
+            let existing = Self.makeProgressEntry(from: row)
+            guard let synced = Self.mergedReadAloudSyncEntry(existing: existing, listening: listening) else {
+                return .skipped
+            }
+            let stmt = makeProgressInsertStatement(from: synced, policy: .restore)
+            try db.execute(stmt.sql, bindings: stmt.bindings)
+            return .saved(synced)
+        }
+        if case .saved = outcome {
+            await didSave?()
+        }
+        return outcome
     }
 
     private static func assignMissingGroup(_ groupID: String, bookID: String) -> SQLiteStatement {
@@ -411,7 +551,7 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
 
     /// 本地优先和保留较新都以确认写入时的记录为准，跳过时不改分组或附属资料。
     func saveFromBackup(_ entry: ReadingProgressEntry, keepingExisting: Bool) async throws -> Bool {
-        let activeGroupID = entry.isInBookshelf ? BookshelfCustomGroups.activeCustomGroupID() : nil
+        let activeGroupID = entry.isInBookshelf ? activeGroupIDProvider() : nil
         let saved = try await database.withTransaction { db in
             let existing = try db.query(
                 "SELECT updated_at, in_bookshelf FROM reading_progress WHERE id = ?;",
@@ -422,7 +562,9 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             }
             let statement = makeProgressInsertStatement(from: entry, policy: .restore)
             try db.execute(statement.sql, bindings: statement.bindings)
-            if let activeGroupID, (existing?.integer("in_bookshelf") ?? 0) == 0 {
+            if let activeGroupID = activeGroupID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !activeGroupID.isEmpty,
+               (existing?.integer("in_bookshelf") ?? 0) == 0 {
                 let group = Self.assignMissingGroup(activeGroupID, bookID: entry.bookID)
                 try db.execute(group.sql, bindings: group.bindings)
             }
@@ -444,7 +586,7 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         revision: @escaping @Sendable (ReadingProgressEntry) -> String,
         replacingWith makeEntry: @escaping @Sendable (ReadingProgressEntry) -> ReadingProgressEntry
     ) async throws -> ProgressConditionalSaveResult {
-        let activeGroupID = BookshelfCustomGroups.activeCustomGroupID()
+        let activeGroupID = activeGroupIDProvider()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let result = try await database.withTransaction { db -> ProgressConditionalSaveResult in
             let rows = try db.query(
                 "SELECT * FROM reading_progress WHERE id = ? LIMIT 1;",
@@ -457,7 +599,7 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             // 版本已在本事务内校验；这里直接无条件覆盖，不套用 .local 的按时间守卫。
             let stmt = makeProgressInsertStatement(from: next, policy: .restore)
             try db.execute(stmt.sql, bindings: stmt.bindings)
-            if next.isInBookshelf, let activeGroupID, !current.isInBookshelf {
+            if next.isInBookshelf, let activeGroupID, !activeGroupID.isEmpty, !current.isInBookshelf {
                 let group = SQLiteBookExtraRepository.setGroupStatement(activeGroupID, bookID: next.bookID)
                 try db.execute(group.sql, bindings: group.bindings)
             }

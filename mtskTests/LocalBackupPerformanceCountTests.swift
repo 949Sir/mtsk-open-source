@@ -227,7 +227,23 @@ private actor CountingProgressRepository: ProgressRepositoryProtocol {
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] { try await base.fetchBookshelf(limit: limit) }
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] { try await base.fetchBookshelfProgress(limit: limit) }
     func save(_ entry: ReadingProgressEntry) async throws { try await base.save(entry) }
+    func saveReturningOutcome(
+        _ entry: ReadingProgressEntry,
+        activeGroupIDOnFirstAdd: String?
+    ) async throws -> ProgressWriteOutcome {
+        try await base.saveReturningOutcome(entry, activeGroupIDOnFirstAdd: activeGroupIDOnFirstAdd)
+    }
     func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws { try await base.saveToBookshelf(entry, groupID: groupID) }
+    func promoteToBookshelf(
+        _ seed: BookshelfPromotionSeed,
+        groupIntent: BookshelfGroupIntent,
+        ensureBookExtra: Bool
+    ) async throws -> BookshelfPromotionResult {
+        try await base.promoteToBookshelf(seed, groupIntent: groupIntent, ensureBookExtra: ensureBookExtra)
+    }
+    func syncFromReadAloud(_ listening: ReadAloudProgressEntry) async throws -> ReadAloudProgressSyncOutcome {
+        try await base.syncFromReadAloud(listening)
+    }
     func saveReplacingNewer(_ entry: ReadingProgressEntry) async throws {
         saveReplacingNewerCount += 1
         try await base.saveReplacingNewer(entry)

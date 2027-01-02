@@ -274,6 +274,54 @@ struct RecentSourceUsage: Equatable, Sendable {
     let lastReadAt: Date
 }
 
+/// 普通阅读进度保存结果：区分实际落库与因库内已有更新时间戳而被条件写跳过的迟到请求（B07 / D01）。
+enum ProgressWriteOutcome: Equatable, Sendable {
+    case saved(ReadingProgressEntry)
+    case skippedStale(current: ReadingProgressEntry)
+
+    var didPersist: Bool {
+        if case .saved = self { return true }
+        return false
+    }
+}
+
+/// 显式入架时的分组意图（B07 / D01）：区分「明确放入主书架」「放入指定分组」与「首次入架沿用活动组（已在架维持原组）」。
+enum BookshelfGroupIntent: Equatable, Sendable {
+    /// 明确放入默认主书架（清空 `book_extra.group_id = NULL`）。
+    case primary
+    /// 明确放入指定自定义分组。
+    case custom(String)
+    /// 未显式指定目标组：仅当原本未在书架时写入传入的活动分组；已在架书籍维持原分组不变。
+    case inheritActiveOnFirstAdd(String?)
+}
+
+/// 显式入架种子：库内无记录时用此初始资料建行；库内已有试读/在架记录时，事务内重读并保留最新阅读位置与时间。
+struct BookshelfPromotionSeed: Equatable, Sendable {
+    let bookID: String
+    let bookTitle: String
+    let author: String
+    let coverURL: String
+    let coverLocalPath: String
+    let initialChapterURL: String
+    let initialChapterTitle: String
+    let initialOffset: Double
+    let initialLocator: ReaderLocator?
+    let requestedAt: Date
+}
+
+/// 显式入架事务提交结果（B07 / D01）。
+struct BookshelfPromotionResult: Equatable, Sendable {
+    let entry: ReadingProgressEntry
+    let wasAlreadyInBookshelf: Bool
+    let didPersist: Bool
+}
+
+/// 在线听书进度原子条件回写结果（B14 / R3b）。
+enum ReadAloudProgressSyncOutcome: Equatable, Sendable {
+    case saved(ReadingProgressEntry)
+    case skipped
+}
+
 protocol ProgressRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> ReadingProgressEntry?
     func fetchAll(limit: Int) async throws -> [ReadingProgressEntry]
@@ -286,7 +334,10 @@ protocol ProgressRepositoryProtocol: Sendable {
     /// 轻量聚合最近 `limit` 条阅读记录中的来源使用频次、在架本数与最近阅读时间（D06/B28）。
     func fetchRecentSourceUsage(limit: Int) async throws -> [String: RecentSourceUsage]
     func save(_ entry: ReadingProgressEntry) async throws
+    func saveReturningOutcome(_ entry: ReadingProgressEntry, activeGroupIDOnFirstAdd: String?) async throws -> ProgressWriteOutcome
     func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws
+    func promoteToBookshelf(_ seed: BookshelfPromotionSeed, groupIntent: BookshelfGroupIntent, ensureBookExtra: Bool) async throws -> BookshelfPromotionResult
+    func syncFromReadAloud(_ listening: ReadAloudProgressEntry) async throws -> ReadAloudProgressSyncOutcome
     /// 覆盖写：即使本地记录更新也换成 `entry`（恢复备份时用户选择以备份为准）。
     func saveReplacingNewer(_ entry: ReadingProgressEntry) async throws
     func remove(bookID: String) async throws
@@ -336,8 +387,187 @@ protocol ReadingHistoryRepositoryProtocol: ProgressRepositoryProtocol {
 }
 
 extension ProgressRepositoryProtocol {
-    func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws {
+    func saveReturningOutcome(
+        _ entry: ReadingProgressEntry,
+        activeGroupIDOnFirstAdd: String? = nil
+    ) async throws -> ProgressWriteOutcome {
+        if let existing = try await fetch(bookID: entry.bookID),
+           existing.updatedAt > entry.updatedAt {
+            return .skippedStale(current: existing)
+        }
         try await save(entry)
+        return .saved(entry)
+    }
+
+    func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws {
+        let seed = BookshelfPromotionSeed(
+            bookID: entry.bookID,
+            bookTitle: entry.bookTitle,
+            author: entry.author,
+            coverURL: entry.coverURL,
+            coverLocalPath: entry.coverLocalPath,
+            initialChapterURL: entry.chapterURL,
+            initialChapterTitle: entry.chapterTitle,
+            initialOffset: entry.offset,
+            initialLocator: entry.locator,
+            requestedAt: entry.updatedAt
+        )
+        let intent: BookshelfGroupIntent = {
+            if let trimmed = groupID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return .custom(trimmed)
+            }
+            return .primary
+        }()
+        _ = try await promoteToBookshelf(seed, groupIntent: intent, ensureBookExtra: false)
+    }
+
+    func promoteToBookshelf(
+        _ seed: BookshelfPromotionSeed,
+        groupIntent: BookshelfGroupIntent = .inheritActiveOnFirstAdd(nil),
+        ensureBookExtra: Bool = false
+    ) async throws -> BookshelfPromotionResult {
+        if let existing = try await fetch(bookID: seed.bookID) {
+            if existing.isInBookshelf,
+               case .inheritActiveOnFirstAdd = groupIntent,
+               !ensureBookExtra {
+                return BookshelfPromotionResult(
+                    entry: existing,
+                    wasAlreadyInBookshelf: true,
+                    didPersist: false
+                )
+            }
+            let merged = Self.mergedPromotedEntry(existing: existing, seed: seed)
+            try await saveReplacingNewer(merged)
+            return BookshelfPromotionResult(
+                entry: merged,
+                wasAlreadyInBookshelf: existing.isInBookshelf,
+                didPersist: true
+            )
+        }
+        let fresh = Self.freshPromotedEntry(from: seed)
+        try await save(fresh)
+        return BookshelfPromotionResult(
+            entry: fresh,
+            wasAlreadyInBookshelf: false,
+            didPersist: true
+        )
+    }
+
+    func syncFromReadAloud(_ listening: ReadAloudProgressEntry) async throws -> ReadAloudProgressSyncOutcome {
+        guard !listening.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let existing = try await fetch(bookID: listening.bookID),
+              let synced = Self.mergedReadAloudSyncEntry(existing: existing, listening: listening) else {
+            return .skipped
+        }
+        try await save(synced)
+        return .saved(synced)
+    }
+
+    static func mergedPromotedEntry(
+        existing: ReadingProgressEntry,
+        seed: BookshelfPromotionSeed
+    ) -> ReadingProgressEntry {
+        let resolvedTitle = existing.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? seed.bookTitle
+            : existing.bookTitle
+        let resolvedAuthor = existing.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? seed.author
+            : existing.author
+        let resolvedCoverURL = existing.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? seed.coverURL
+            : existing.coverURL
+        let resolvedCoverLocal = existing.coverLocalPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? seed.coverLocalPath
+            : existing.coverLocalPath
+        let hasExistingChapter = !existing.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || existing.locator != nil
+        return ReadingProgressEntry(
+            bookID: existing.bookID,
+            bookTitle: resolvedTitle,
+            author: resolvedAuthor,
+            coverURL: resolvedCoverURL,
+            coverLocalPath: resolvedCoverLocal,
+            chapterURL: hasExistingChapter ? existing.chapterURL : seed.initialChapterURL,
+            chapterTitle: hasExistingChapter ? existing.chapterTitle : seed.initialChapterTitle,
+            offset: hasExistingChapter ? existing.offset : seed.initialOffset,
+            createdAt: existing.createdAt,
+            updatedAt: max(existing.updatedAt, seed.requestedAt),
+            locator: existing.locator ?? (hasExistingChapter ? nil : seed.initialLocator),
+            isInBookshelf: true
+        )
+    }
+
+    static func freshPromotedEntry(from seed: BookshelfPromotionSeed) -> ReadingProgressEntry {
+        ReadingProgressEntry(
+            bookID: seed.bookID,
+            bookTitle: seed.bookTitle,
+            author: seed.author,
+            coverURL: seed.coverURL,
+            coverLocalPath: seed.coverLocalPath,
+            chapterURL: seed.initialChapterURL,
+            chapterTitle: seed.initialChapterTitle,
+            offset: seed.initialOffset,
+            createdAt: seed.requestedAt,
+            updatedAt: seed.requestedAt,
+            locator: seed.initialLocator,
+            isInBookshelf: true
+        )
+    }
+
+    static func mergedReadAloudSyncEntry(
+        existing: ReadingProgressEntry,
+        listening: ReadAloudProgressEntry
+    ) -> ReadingProgressEntry? {
+        let existingSource = existing.locator?.sourceID ?? ""
+        if !listening.sourceID.isEmpty, !existingSource.isEmpty, existingSource != listening.sourceID {
+            return nil
+        }
+        guard listening.updatedAt > existing.updatedAt else { return nil }
+        if let locator = existing.locator,
+           locator.chapterURL == listening.chapterURL,
+           locator.textOffset == listening.textOffset {
+            return nil
+        }
+        let previous = existing.locator
+        let percent: Double
+        if let length = listening.chapterLength, length > 0 {
+            percent = min(max(Double(listening.textOffset) / Double(length), 0), 1)
+        } else {
+            percent = 0
+        }
+        let locator = ReaderLocator(
+            bookID: listening.bookID,
+            sourceID: listening.sourceID.isEmpty ? existingSource : listening.sourceID,
+            chapterID: listening.chapterID,
+            chapterURL: listening.chapterURL,
+            chapterTitle: listening.chapterTitle,
+            chapterIndex: listening.chapterIndex,
+            paragraphIndex: 0,
+            textOffset: listening.textOffset,
+            scrollOffset: 0,
+            pageIndex: 0,
+            totalPages: 1,
+            progressPercent: percent,
+            fontSize: previous?.fontSize ?? 0,
+            lineHeight: previous?.lineHeight ?? 0,
+            screenSize: previous?.screenSize ?? .zero,
+            readingMode: previous?.readingMode ?? .paged,
+            updatedAt: listening.updatedAt
+        )
+        return ReadingProgressEntry(
+            bookID: existing.bookID,
+            bookTitle: existing.bookTitle,
+            author: existing.author,
+            coverURL: existing.coverURL,
+            coverLocalPath: existing.coverLocalPath,
+            chapterURL: listening.chapterURL,
+            chapterTitle: listening.chapterTitle,
+            offset: 0,
+            createdAt: existing.createdAt,
+            updatedAt: listening.updatedAt,
+            locator: locator,
+            isInBookshelf: existing.isInBookshelf
+        )
     }
 
     func saveReplacingNewer(_ entry: ReadingProgressEntry) async throws {

@@ -1,0 +1,1333 @@
+import Foundation
+import XCTest
+@testable import mtsk
+
+/// B01 标准脱敏样本书库夹具：供数据一致性、备份恢复、阅读/听书同步与书架回归测试跨批次复用，绝不触碰真实用户库。
+/// 覆盖六类基准样本：
+/// - A (`onlineReadTextBook`)：已读在线文字书（在架、第 8 章非零进度、含扩展资料/目录摘要/书签/批注）
+/// - B (`localIllustratedEPUB`)：本地含图 EPUB 样本（合法 64 位 SHA-256 ID、多章与插图资源定位）
+/// - C (`localPDFSample`)：本地 PDF 样本（合法 64 位 SHA-256 ID、多页目录与当前页进度）
+/// - D (`comicSample`)：在线漫画样本（公共在架进度 + 独立漫画页进度 + 结构化章节清单）
+/// - E (`activeReadAloudBook`)：在线在听文字书（公共在架进度 + 独立听书 UTF-16 锚点进度）
+/// - F (`unreadShelfBook`)：未读新入架书（首章零偏移、零百分比，验证已读与未读严格区分）
+struct B01SampleLibraryFixture: Sendable {
+    static let baseDate = Date(timeIntervalSince1970: 1_735_689_600)
+
+    // MARK: - A: 已读在线文字书
+
+    let onlineReadTextBook: ReadingProgressEntry
+    let onlineReadTextExtra: BookExtraEntry
+    let onlineReadTextCatalogSummary: BookshelfCatalogSummary
+    let onlineReadTextBookmark: BookmarkEntry
+    let onlineReadTextAnnotation: BookAnnotationEntry
+
+    // MARK: - B & C: 本地含图 EPUB 与本地 PDF
+
+    let localIllustratedEPUB: LocalBook
+    let localIllustratedEPUBBookmark: BookmarkEntry
+    let localPDFSample: LocalBook
+    let localPDFAnnotation: BookAnnotationEntry
+
+    // MARK: - D: 在线漫画样本
+
+    let comicGeneralProgress: ReadingProgressEntry
+    let comicLocator: ComicReaderLocator
+    let comicManifest: ComicChapterManifest
+
+    // MARK: - E: 在线在听文字书
+
+    let activeReadAloudBook: ReadingProgressEntry
+    let activeReadAloudProgress: ReadAloudProgressEntry
+
+    // MARK: - F: 未读新入架书
+
+    let unreadShelfBook: ReadingProgressEntry
+
+    static func makeStandard() -> B01SampleLibraryFixture {
+        let t0 = baseDate
+        let bookAID = "sample-text::https://fixture.invalid/books/book-a"
+        let bookAChapterURL = "https://fixture.invalid/books/book-a/ch-8"
+        let bookALocator = ReaderLocator(
+            bookID: bookAID,
+            sourceID: "sample-text",
+            chapterID: "ch-8",
+            chapterURL: bookAChapterURL,
+            chapterTitle: "第八章 夜雨孤灯",
+            chapterIndex: 7,
+            paragraphIndex: 12,
+            textOffset: 420,
+            scrollOffset: 0,
+            pageIndex: 2,
+            totalPages: 6,
+            progressPercent: 0.42,
+            fontSize: 18,
+            lineHeight: 1.5,
+            screenSize: ReaderScreenSize(width: 390, height: 844),
+            readingMode: .paged,
+            updatedAt: t0.addingTimeInterval(200)
+        )
+        let onlineReadTextBook = ReadingProgressEntry(
+            bookID: bookAID,
+            bookTitle: "样本甲·山河长卷",
+            author: "脱敏作者甲",
+            coverURL: "https://fixture.invalid/covers/book-a.jpg",
+            coverLocalPath: "",
+            chapterURL: bookAChapterURL,
+            chapterTitle: "第八章 夜雨孤灯",
+            offset: 0,
+            createdAt: t0,
+            updatedAt: t0.addingTimeInterval(200),
+            locator: bookALocator,
+            isInBookshelf: true
+        )
+        let onlineReadTextExtra = BookExtraEntry(
+            bookID: bookAID,
+            customCover: nil,
+            customIntro: "样本甲自定义简介",
+            groupID: "group-literature",
+            stopUpdate: false,
+            totalChapterNum: 64,
+            lastCheckTime: t0.addingTimeInterval(200),
+            customTag: "样本",
+            extraJSON: nil
+        )
+        let onlineReadTextCatalogSummary = BookshelfCatalogSummary(
+            bookID: bookAID,
+            sourceID: "sample-text",
+            cacheChapterListURL: "https://fixture.invalid/books/book-a/toc",
+            cacheFetchedAt: t0.addingTimeInterval(180).timeIntervalSince1970,
+            chapterCount: 64,
+            latestChapterTitle: "第六十四章 终章",
+            catalogURL: "https://fixture.invalid/books/book-a/toc"
+        )
+        let onlineReadTextBookmark = BookmarkEntry(
+            bookID: bookAID,
+            bookTitle: onlineReadTextBook.bookTitle,
+            chapterURL: bookAChapterURL,
+            chapterTitle: onlineReadTextBook.chapterTitle,
+            pageIndex: 2,
+            createdAt: t0.addingTimeInterval(190),
+            updatedAt: t0.addingTimeInterval(190),
+            anchor: BookmarkContentAnchor(
+                utf16Offset: 420,
+                quote: "窗外雨声渐密，灯花轻落。",
+                prefix: "他合上旧卷，",
+                suffix: "远处更鼓三声。"
+            )
+        )
+        let onlineReadTextAnnotation = BookAnnotationEntry(
+            id: "fixture-annotation-book-a",
+            bookID: bookAID,
+            sourceID: "sample-text",
+            chapterID: "ch-8",
+            chapterURL: bookAChapterURL,
+            chapterTitle: onlineReadTextBook.chapterTitle,
+            chapterIndex: 7,
+            utf16Location: 420,
+            utf16Length: 12,
+            quoteText: "窗外雨声渐密，灯花轻落。",
+            prefixContext: "他合上旧卷，",
+            suffixContext: "远处更鼓三声。",
+            style: .wave,
+            color: .terracotta,
+            noteText: "样本甲批注",
+            createdAt: t0.addingTimeInterval(195),
+            updatedAt: t0.addingTimeInterval(195)
+        )
+
+        let epubID = String(repeating: "b", count: 64)
+        let epubChapters = [
+            LocalBook.Chapter(path: "OEBPS/ch1.xhtml", title: "第一章 启程"),
+            LocalBook.Chapter(path: "OEBPS/ch2-illus.xhtml", title: "第二章 插图卷"),
+            LocalBook.Chapter(path: "OEBPS/ch3.xhtml", title: "第三章 归途")
+        ]
+        let localIllustratedEPUB = LocalBook(
+            id: epubID,
+            title: "样本乙·插图本纪行",
+            author: "脱敏作者乙",
+            format: .epub,
+            chapters: epubChapters,
+            navigation: epubChapters,
+            epubCatalogVersion: 2,
+            coverPath: "OEBPS/images/cover.jpg",
+            introduction: "含内嵌插图章节的本地 EPUB 样本",
+            tags: ["EPUB", "插图"],
+            importedAt: t0,
+            chapterIndex: 1,
+            progression: 0.35,
+            lastReadAt: t0.addingTimeInterval(240),
+            lastResourcePath: "OEBPS/ch2-illus.xhtml",
+            textOffset: 168,
+            groupID: "group-local"
+        )
+        let localEPUBReadAloudID = LocalBookReadAloudSource.bookID(for: localIllustratedEPUB)
+        let localIllustratedEPUBBookmark = BookmarkEntry(
+            bookID: localEPUBReadAloudID,
+            bookTitle: localIllustratedEPUB.title,
+            chapterURL: "OEBPS/ch2-illus.xhtml",
+            chapterTitle: "第二章 插图卷",
+            pageIndex: 1,
+            createdAt: t0.addingTimeInterval(240),
+            updatedAt: t0.addingTimeInterval(240),
+            anchor: BookmarkContentAnchor(utf16Offset: 168, quote: "插图页题记", prefix: "", suffix: "")
+        )
+
+        let pdfID = String(repeating: "c", count: 64)
+        let pdfPages = (1...10).map { page in
+            LocalBook.Chapter(path: "page-\(page)", title: "第 \(page) 页")
+        }
+        let localPDFSample = LocalBook(
+            id: pdfID,
+            title: "样本丙·版式手册",
+            author: "脱敏作者丙",
+            format: .pdf,
+            chapters: pdfPages,
+            navigation: [
+                LocalBook.Chapter(path: "page-1", title: "封面与目录"),
+                LocalBook.Chapter(path: "page-4", title: "正文第一节")
+            ],
+            coverPath: nil,
+            introduction: "本地 PDF 多页基准样本",
+            tags: ["PDF"],
+            importedAt: t0,
+            chapterIndex: 3,
+            progression: 0,
+            lastReadAt: t0.addingTimeInterval(260),
+            lastResourcePath: "page-4"
+        )
+        let localPDFReadAloudID = LocalBookReadAloudSource.bookID(for: localPDFSample)
+        let localPDFAnnotation = BookAnnotationEntry(
+            id: "fixture-annotation-local-pdf",
+            bookID: localPDFReadAloudID,
+            sourceID: "local",
+            chapterID: "page-4",
+            chapterURL: "page-4",
+            chapterTitle: "第 4 页",
+            chapterIndex: 3,
+            utf16Location: 10,
+            utf16Length: 6,
+            quoteText: "版式基准段落",
+            noteText: "PDF 批注",
+            createdAt: t0.addingTimeInterval(260),
+            updatedAt: t0.addingTimeInterval(260)
+        )
+
+        let comicBookID = "sample-comic::https://fixture.invalid/comics/book-d"
+        let comicChapterURL = "https://fixture.invalid/comics/book-d/ep-3"
+        let comicGeneralProgress = ReadingProgressEntry(
+            bookID: comicBookID,
+            bookTitle: "样本丁·墨线绘卷",
+            author: "脱敏作者丁",
+            coverURL: "https://fixture.invalid/covers/book-d.jpg",
+            coverLocalPath: "",
+            chapterURL: comicChapterURL,
+            chapterTitle: "第 3 话 破晓",
+            offset: 0,
+            createdAt: t0,
+            updatedAt: t0.addingTimeInterval(300),
+            locator: ReaderLocator.legacy(
+                bookID: comicBookID,
+                sourceID: "sample-comic",
+                chapterID: "ep-3",
+                chapterURL: comicChapterURL,
+                chapterTitle: "第 3 话 破晓",
+                chapterIndex: 2,
+                offset: 0,
+                updatedAt: t0.addingTimeInterval(300)
+            ),
+            isInBookshelf: true
+        )
+        let comicLocator = ComicReaderLocator(
+            bookID: comicBookID,
+            sourceID: "sample-comic",
+            chapterID: "ep-3",
+            chapterURL: comicChapterURL,
+            chapterTitle: "第 3 话 破晓",
+            chapterIndex: 2,
+            pageIndex: 4,
+            pageCount: 12,
+            progressInPage: 0.25,
+            mode: ComicReadingMode.scroll.rawValue,
+            updatedAt: t0.addingTimeInterval(300)
+        )
+        let comicManifest = ComicChapterManifest(
+            bookID: comicBookID,
+            sourceID: "sample-comic",
+            chapterID: "ep-3",
+            chapterURL: comicChapterURL,
+            chapterIndex: 2,
+            title: "第 3 话 破晓",
+            revision: "rev-d-ep3",
+            pages: [
+                ComicPage(
+                    pageID: "p0",
+                    pageIndex: 0,
+                    resource: ComicImageResource(
+                        originalReference: "https://fixture.invalid/comics/book-d/ep-3/0.jpg",
+                        resolvedURL: "https://fixture.invalid/comics/book-d/ep-3/0.jpg",
+                        hasRequestOptions: false,
+                        isDataURL: false
+                    )
+                )
+            ],
+            fetchedAt: t0.addingTimeInterval(295)
+        )
+
+        let audioTextBookID = "sample-text::https://fixture.invalid/books/book-e"
+        let audioChapterURL = "https://fixture.invalid/books/book-e/ch-5"
+        let activeReadAloudBook = ReadingProgressEntry(
+            bookID: audioTextBookID,
+            bookTitle: "样本戊·听风录",
+            author: "脱敏作者戊",
+            coverURL: "https://fixture.invalid/covers/book-e.jpg",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/books/book-e/ch-4",
+            chapterTitle: "第四章 松涛",
+            offset: 0,
+            createdAt: t0,
+            updatedAt: t0.addingTimeInterval(100),
+            locator: ReaderLocator(
+                bookID: audioTextBookID,
+                sourceID: "sample-text",
+                chapterID: "ch-4",
+                chapterURL: "https://fixture.invalid/books/book-e/ch-4",
+                chapterTitle: "第四章 松涛",
+                chapterIndex: 3,
+                paragraphIndex: 2,
+                textOffset: 90,
+                scrollOffset: 0,
+                pageIndex: 0,
+                totalPages: 4,
+                progressPercent: 0.15,
+                fontSize: 18,
+                lineHeight: 1.5,
+                screenSize: ReaderScreenSize(width: 390, height: 844),
+                readingMode: .paged,
+                updatedAt: t0.addingTimeInterval(100)
+            ),
+            isInBookshelf: true
+        )
+        let activeReadAloudProgress = ReadAloudProgressEntry(
+            bookID: audioTextBookID,
+            sourceID: "sample-text",
+            chapterID: "ch-5",
+            chapterURL: audioChapterURL,
+            chapterTitle: "第五章 听泉",
+            chapterIndex: 4,
+            textOffset: 540,
+            cueID: "cue-14",
+            anchorText: "山泉自石上流过，清泠可辨。",
+            anchorPrefix: "行至半山，",
+            chapterLength: 1_800,
+            updatedAt: t0.addingTimeInterval(320)
+        )
+
+        let unreadBookID = "sample-text::https://fixture.invalid/books/book-f"
+        let unreadChapterURL = "https://fixture.invalid/books/book-f/ch-1"
+        let unreadShelfBook = ReadingProgressEntry(
+            bookID: unreadBookID,
+            bookTitle: "样本己·未启之卷",
+            author: "脱敏作者己",
+            coverURL: "https://fixture.invalid/covers/book-f.jpg",
+            coverLocalPath: "",
+            chapterURL: unreadChapterURL,
+            chapterTitle: "第一章 序",
+            offset: 0,
+            createdAt: t0.addingTimeInterval(50),
+            updatedAt: t0.addingTimeInterval(50),
+            locator: ReaderLocator.legacy(
+                bookID: unreadBookID,
+                sourceID: "sample-text",
+                chapterID: "ch-1",
+                chapterURL: unreadChapterURL,
+                chapterTitle: "第一章 序",
+                chapterIndex: 0,
+                offset: 0,
+                updatedAt: t0.addingTimeInterval(50)
+            ),
+            isInBookshelf: true
+        )
+
+        return B01SampleLibraryFixture(
+            onlineReadTextBook: onlineReadTextBook,
+            onlineReadTextExtra: onlineReadTextExtra,
+            onlineReadTextCatalogSummary: onlineReadTextCatalogSummary,
+            onlineReadTextBookmark: onlineReadTextBookmark,
+            onlineReadTextAnnotation: onlineReadTextAnnotation,
+            localIllustratedEPUB: localIllustratedEPUB,
+            localIllustratedEPUBBookmark: localIllustratedEPUBBookmark,
+            localPDFSample: localPDFSample,
+            localPDFAnnotation: localPDFAnnotation,
+            comicGeneralProgress: comicGeneralProgress,
+            comicLocator: comicLocator,
+            comicManifest: comicManifest,
+            activeReadAloudBook: activeReadAloudBook,
+            activeReadAloudProgress: activeReadAloudProgress,
+            unreadShelfBook: unreadShelfBook
+        )
+    }
+
+    func seedIntoSQLite(database: Database) async throws {
+        let progressRepo = SQLiteProgressRepository(database: database)
+        let extraRepo = SQLiteBookExtraRepository(database: database)
+        let cacheRepo = SQLiteCacheRepository(database: database)
+        let bookmarkRepo = SQLiteBookmarkRepository(database: database)
+        let annotationRepo = SQLiteBookAnnotationRepository(database: database)
+        let comicProgressRepo = SQLiteComicReadingProgressRepository(database: database)
+        let comicManifestRepo = SQLiteComicManifestRepository(database: database)
+        let readAloudRepo = SQLiteReadAloudProgressRepository(database: database)
+
+        try await progressRepo.save(onlineReadTextBook)
+        try await extraRepo.save(onlineReadTextExtra)
+        try await cacheRepo.saveBookshelfCatalogSummary(onlineReadTextCatalogSummary)
+        try await bookmarkRepo.save(onlineReadTextBookmark)
+        try await annotationRepo.save(onlineReadTextAnnotation)
+
+        try await bookmarkRepo.save(localIllustratedEPUBBookmark)
+        try await annotationRepo.save(localPDFAnnotation)
+
+        _ = try await comicProgressRepo.saveAtomic(locator: comicLocator, generalProgress: comicGeneralProgress)
+        try await comicManifestRepo.save(comicManifest)
+
+        try await progressRepo.save(activeReadAloudBook)
+        try await readAloudRepo.save(activeReadAloudProgress)
+
+        try await progressRepo.save(unreadShelfBook)
+    }
+}
+
+/// 路线 A（B01 → B02 → B07 / B08 / B14）数据访问一致性与并发不变量回归测试。
+/// 全部用例运行于隔离临时 SQLite 文件，不触碰真实用户库。
+final class ReadingDataConsistencyBaselineTests: XCTestCase {
+
+    // MARK: - B01: 样本库确定性与多介质覆盖基线
+
+    func testB01SampleLibraryFixtureDeterminismAndMediaCoverage() async throws {
+        let first = B01SampleLibraryFixture.makeStandard()
+        let second = B01SampleLibraryFixture.makeStandard()
+        XCTAssertEqual(first.onlineReadTextBook, second.onlineReadTextBook)
+        XCTAssertEqual(first.localIllustratedEPUB, second.localIllustratedEPUB)
+        XCTAssertEqual(first.localPDFSample, second.localPDFSample)
+        XCTAssertEqual(first.comicLocator, second.comicLocator)
+        XCTAssertEqual(first.activeReadAloudProgress, second.activeReadAloudProgress)
+        XCTAssertEqual(first.unreadShelfBook, second.unreadShelfBook)
+
+        XCTAssertTrue(LocalBook.isValidID(first.localIllustratedEPUB.id))
+        XCTAssertTrue(LocalBook.isValidID(first.localPDFSample.id))
+        XCTAssertGreaterThan(first.localIllustratedEPUB.storedWholeBookProgress, 0)
+        XCTAssertEqual(first.localPDFSample.storedWholeBookProgress, 3.0 / 9.0, accuracy: 0.0001)
+        XCTAssertEqual(first.unreadShelfBook.locator?.chapterIndex, 0)
+        XCTAssertEqual(first.unreadShelfBook.locator?.textOffset, 0)
+        XCTAssertEqual(first.unreadShelfBook.locator?.progressPercent, 0)
+
+        let (database, cleanup) = try makeTempDatabase(prefix: "b01-fixture")
+        defer { cleanup() }
+
+        try await first.seedIntoSQLite(database: database)
+
+        let progressRepo = SQLiteProgressRepository(database: database)
+        let snapshots = try await progressRepo.fetchBookshelfProgress(limit: 20)
+        XCTAssertEqual(snapshots.count, 4, "A/D/E/F 四本在线样本均应在架")
+        let snapA = try XCTUnwrap(snapshots.first { $0.entry.bookID == first.onlineReadTextBook.bookID })
+        XCTAssertEqual(snapA.groupID, "group-literature")
+        XCTAssertEqual(snapA.catalogSummary?.chapterCount, 64)
+        let snapD = try XCTUnwrap(snapshots.first { $0.entry.bookID == first.comicGeneralProgress.bookID })
+        XCTAssertEqual(snapD.comic?.pageIndex, 4)
+        XCTAssertEqual(snapD.comic?.pageCount, 12)
+
+        await database.closeForAppReset()
+    }
+
+    // MARK: - B02 + B07: 试读后入架单事务回读保进度与分组意图原子性
+
+    func testB02AndB07PromoteToBookshelfPreservesNewerTrialProgressAndAppliesGroupIntentAtomically() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b07-promote")
+        defer { cleanup() }
+
+        let didSaveCounter = LockedCounter()
+        let activeGroupBox = LockedStringBox("group-active")
+        let progressRepo = SQLiteProgressRepository(
+            database: database,
+            didSave: { didSaveCounter.increment() },
+            activeGroupIDProvider: { activeGroupBox.value }
+        )
+        let extraRepo = SQLiteBookExtraRepository(database: database)
+
+        let t100 = Date(timeIntervalSince1970: 1_736_000_100)
+        let t200 = Date(timeIntervalSince1970: 1_736_000_200)
+        let bookID = "src::https://fixture.invalid/books/trial-to-shelf"
+
+        // 1. 先落库 t=200 的试读记录（未在架，已读到第 8 章 textOffset=420）
+        let trialLocator = ReaderLocator(
+            bookID: bookID,
+            sourceID: "src",
+            chapterID: "ch-8",
+            chapterURL: "https://fixture.invalid/books/trial-to-shelf/ch-8",
+            chapterTitle: "第八章 试读深处",
+            chapterIndex: 7,
+            paragraphIndex: 5,
+            textOffset: 420,
+            scrollOffset: 0,
+            pageIndex: 1,
+            totalPages: 4,
+            progressPercent: 0.5,
+            fontSize: 18,
+            lineHeight: 1.5,
+            screenSize: ReaderScreenSize(width: 390, height: 844),
+            readingMode: .paged,
+            updatedAt: t200
+        )
+        try await progressRepo.save(ReadingProgressEntry(
+            bookID: bookID,
+            bookTitle: "试读书",
+            author: "作者",
+            coverURL: "https://fixture.invalid/covers/trial.jpg",
+            coverLocalPath: "",
+            chapterURL: trialLocator.chapterURL,
+            chapterTitle: trialLocator.chapterTitle,
+            offset: 0,
+            createdAt: t100,
+            updatedAt: t200,
+            locator: trialLocator,
+            isInBookshelf: false
+        ))
+        XCTAssertEqual(didSaveCounter.value, 1)
+        let extraBeforePromote = try await extraRepo.fetch(bookID: bookID)
+        XCTAssertNil(extraBeforePromote, "试读记录不得产生隐式分组")
+
+        // 2. 详情页在 t=100 采样并异步缓存好封面后发起入架到指定分组 group-scifi：
+        //    必须保留 t=200 的第 8 章 / textOffset=420，同时把 in_bookshelf 翻为 true、回填本地封面并写入分组。
+        let staleSeed = BookshelfPromotionSeed(
+            bookID: bookID,
+            bookTitle: "试读书",
+            author: "作者",
+            coverURL: "https://fixture.invalid/covers/trial.jpg",
+            coverLocalPath: "cached/trial-cover.jpg",
+            initialChapterURL: "https://fixture.invalid/books/trial-to-shelf/ch-1",
+            initialChapterTitle: "第一章 起始",
+            initialOffset: 0,
+            initialLocator: ReaderLocator.legacy(
+                bookID: bookID,
+                sourceID: "src",
+                chapterID: "ch-1",
+                chapterURL: "https://fixture.invalid/books/trial-to-shelf/ch-1",
+                chapterTitle: "第一章 起始",
+                chapterIndex: 0,
+                offset: 0,
+                updatedAt: t100
+            ),
+            requestedAt: t100
+        )
+        let customPromote = try await progressRepo.promoteToBookshelf(
+            staleSeed,
+            groupIntent: .custom("group-scifi"),
+            ensureBookExtra: true
+        )
+        XCTAssertFalse(customPromote.wasAlreadyInBookshelf)
+        XCTAssertTrue(customPromote.didPersist)
+        XCTAssertEqual(didSaveCounter.value, 2)
+
+        let storedAfterCustom = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        XCTAssertTrue(storedAfterCustom.isInBookshelf)
+        XCTAssertEqual(storedAfterCustom.updatedAt, t200)
+        XCTAssertEqual(storedAfterCustom.chapterURL, trialLocator.chapterURL)
+        XCTAssertEqual(storedAfterCustom.locator?.textOffset, 420)
+        XCTAssertEqual(storedAfterCustom.coverLocalPath, "cached/trial-cover.jpg")
+        let extraAfterCustom = try XCTUnwrap(try await extraRepo.fetch(bookID: bookID))
+        XCTAssertEqual(extraAfterCustom.groupID, "group-scifi")
+        XCTAssertEqual(extraAfterCustom.lastCheckTime, t100)
+
+        // 3. 明确指定放入默认主书架（.primary）：清空 group_id = nil，仍不倒退阅读进度。
+        _ = try await progressRepo.promoteToBookshelf(
+            staleSeed,
+            groupIntent: .primary,
+            ensureBookExtra: false
+        )
+        let extraAfterPrimary = try XCTUnwrap(try await extraRepo.fetch(bookID: bookID))
+        XCTAssertNil(extraAfterPrimary.groupID, ".primary 必须清空自定义分组")
+        let storedAfterPrimary = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        XCTAssertEqual(storedAfterPrimary.locator?.textOffset, 420)
+
+        // 4. 旧接口 saveToBookshelf(staleEntryAt100, groupID: "group-history") 面对更新试读行时：
+        //    绝不留下 (200, in_bookshelf=0, group="group-history") 撕裂态。
+        let legacyBookID = "src::https://fixture.invalid/books/legacy-save-to-shelf"
+        try await progressRepo.save(ReadingProgressEntry(
+            bookID: legacyBookID,
+            bookTitle: "旧接口入架书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/books/legacy-save-to-shelf/ch-6",
+            chapterTitle: "第六章",
+            offset: 128,
+            createdAt: t100,
+            updatedAt: t200,
+            locator: nil,
+            isInBookshelf: false
+        ))
+        try await progressRepo.saveToBookshelf(ReadingProgressEntry(
+            bookID: legacyBookID,
+            bookTitle: "旧接口入架书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/books/legacy-save-to-shelf/ch-1",
+            chapterTitle: "第一章",
+            offset: 0,
+            createdAt: t100,
+            updatedAt: t100,
+            locator: nil,
+            isInBookshelf: true
+        ), groupID: "group-history")
+
+        let legacyStored = try XCTUnwrap(try await progressRepo.fetch(bookID: legacyBookID))
+        XCTAssertTrue(legacyStored.isInBookshelf, "saveToBookshelf 不得漏翻 in_bookshelf")
+        XCTAssertEqual(legacyStored.chapterURL, "https://fixture.invalid/books/legacy-save-to-shelf/ch-6")
+        XCTAssertEqual(legacyStored.offset, 128)
+        let legacyExtra = try await extraRepo.fetch(bookID: legacyBookID)
+        XCTAssertEqual(legacyExtra?.groupID, "group-history")
+
+        // 5. PromoteBookToBookshelfUseCase：首次入架继承活动组，已在架书籍重复调用（如听书切章）零写库、不改原分组。
+        let promoteUseCase = PromoteBookToBookshelfUseCase(
+            progressRepository: progressRepo,
+            activeGroupIDProvider: { activeGroupBox.value }
+        )
+        let autoBookID = "src::https://fixture.invalid/books/auto-listen"
+        _ = try await promoteUseCase.execute(
+            bookID: autoBookID,
+            bookTitle: "听书自动入架",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: nil,
+            listenChapterURL: "https://fixture.invalid/books/auto-listen/ch-1",
+            listenChapterTitle: "第一章",
+            sourceID: "src",
+            updatedAt: t100
+        )
+        let autoExtraFirst = try await extraRepo.fetch(bookID: autoBookID)
+        XCTAssertEqual(autoExtraFirst?.groupID, "group-active")
+        let savesBeforeRepeat = didSaveCounter.value
+
+        activeGroupBox.value = "group-other"
+        let repeated = try await promoteUseCase.execute(
+            bookID: autoBookID,
+            bookTitle: "听书自动入架",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: nil,
+            listenChapterURL: "https://fixture.invalid/books/auto-listen/ch-2",
+            listenChapterTitle: "第二章",
+            sourceID: "src",
+            updatedAt: t200
+        )
+        XCTAssertEqual(didSaveCounter.value, savesBeforeRepeat, "已在架书籍重复触发自动入架不应写库或触发 didSave")
+        XCTAssertEqual(repeated.chapterURL, "https://fixture.invalid/books/auto-listen/ch-1")
+        let autoExtraAfterRepeat = try await extraRepo.fetch(bookID: autoBookID)
+        XCTAssertEqual(autoExtraAfterRepeat?.groupID, "group-active", "已在架书籍不应被后续活动组覆盖原组")
+
+        await database.closeForAppReset()
+    }
+
+    // MARK: - B02 + B07: 迟到普通 save 跳过幽灵分组与 didSave 副作用
+
+    func testB02AndB07StaleNormalSaveSkipsSideEffectsAndPreventsGhostGroup() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b07-stale-save")
+        defer { cleanup() }
+
+        let didSaveCounter = LockedCounter()
+        let progressRepo = SQLiteProgressRepository(
+            database: database,
+            didSave: { didSaveCounter.increment() },
+            activeGroupIDProvider: { "group-active" }
+        )
+        let extraRepo = SQLiteBookExtraRepository(database: database)
+
+        let t100 = Date(timeIntervalSince1970: 1_736_010_100)
+        let t200 = Date(timeIntervalSince1970: 1_736_010_200)
+        let bookID = "src::https://fixture.invalid/books/stale-normal-save"
+
+        // 先写入 t=200 的试读记录（in_bookshelf = false）
+        let newerTrial = ReadingProgressEntry(
+            bookID: bookID,
+            bookTitle: "并发保存书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/books/stale-normal-save/ch-4",
+            chapterTitle: "第四章",
+            offset: 88,
+            createdAt: t100,
+            updatedAt: t200,
+            locator: nil,
+            isInBookshelf: false
+        )
+        let firstOutcome = try await progressRepo.saveReturningOutcome(newerTrial)
+        XCTAssertEqual(firstOutcome, .saved(newerTrial))
+        XCTAssertEqual(didSaveCounter.value, 1)
+
+        // 迟到的 t=100 写入（即便携带 isInBookshelf = true）：条件写 0 行生效，必须返回 .skippedStale，
+        // 不写 book_extra.group_id，也不触发 didSave。
+        let staleShelfWrite = ReadingProgressEntry(
+            bookID: bookID,
+            bookTitle: "并发保存书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://fixture.invalid/books/stale-normal-save/ch-1",
+            chapterTitle: "第一章",
+            offset: 0,
+            createdAt: t100,
+            updatedAt: t100,
+            locator: nil,
+            isInBookshelf: true
+        )
+        let staleOutcome = try await progressRepo.saveReturningOutcome(staleShelfWrite)
+        XCTAssertEqual(staleOutcome, .skippedStale(current: newerTrial))
+        XCTAssertEqual(didSaveCounter.value, 1, "被条件写跳过的旧进度不得触发 didSave")
+        let storedAfterStale = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        XCTAssertFalse(storedAfterStale.isInBookshelf)
+        XCTAssertEqual(storedAfterStale.chapterURL, newerTrial.chapterURL)
+        let ghostExtra = try await extraRepo.fetch(bookID: bookID)
+        XCTAssertNil(ghostExtra, "迟到写入被跳过时不得在 book_extra 留下幽灵分组")
+
+        // 同时间戳（t=200）正常入架保存：允许按 .local (>=) 落库并首次继承活动组。
+        let equalTimestampShelfWrite = ReadingProgressEntry(
+            bookID: bookID,
+            bookTitle: "并发保存书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: newerTrial.chapterURL,
+            chapterTitle: newerTrial.chapterTitle,
+            offset: newerTrial.offset,
+            createdAt: t100,
+            updatedAt: t200,
+            locator: nil,
+            isInBookshelf: true
+        )
+        let validOutcome = try await progressRepo.saveReturningOutcome(equalTimestampShelfWrite)
+        XCTAssertTrue(validOutcome.didPersist)
+        XCTAssertEqual(didSaveCounter.value, 2)
+        let validExtra = try await extraRepo.fetch(bookID: bookID)
+        XCTAssertEqual(validExtra?.groupID, "group-active")
+
+        await database.closeForAppReset()
+    }
+
+    // MARK: - B02 + B14: 听书进度单事务严格较新回写（拦截同秒竞态与换源错写）
+
+    func testB02AndB14ReadAloudSyncAtomicStrictNewerTimestampAndSourceGuard() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b14-tts-sync")
+        defer { cleanup() }
+
+        let didSaveCounter = LockedCounter()
+        let progressRepo = SQLiteProgressRepository(
+            database: database,
+            didSave: { didSaveCounter.increment() }
+        )
+        let syncUseCase = SyncReadingProgressFromReadAloudUseCase(progressRepository: progressRepo)
+
+        let t100 = Date(timeIntervalSince1970: 1_736_020_100)
+        let t200 = Date(timeIntervalSince1970: 1_736_020_200)
+        let t300 = Date(timeIntervalSince1970: 1_736_020_300)
+        let bookID = "src-a::https://fixture.invalid/books/tts-race"
+
+        func makeReadingEntry(sourceID: String, chapterIndex: Int, chapterSlug: String, textOffset: Int, updatedAt: Date) -> ReadingProgressEntry {
+            let url = "https://fixture.invalid/books/tts-race/\(chapterSlug)"
+            return ReadingProgressEntry(
+                bookID: bookID,
+                bookTitle: "听书同步测试书",
+                author: "作者",
+                coverURL: "",
+                coverLocalPath: "",
+                chapterURL: url,
+                chapterTitle: "章节 \(chapterSlug)",
+                offset: 0,
+                createdAt: t100,
+                updatedAt: updatedAt,
+                locator: ReaderLocator(
+                    bookID: bookID,
+                    sourceID: sourceID,
+                    chapterID: chapterSlug,
+                    chapterURL: url,
+                    chapterTitle: "章节 \(chapterSlug)",
+                    chapterIndex: chapterIndex,
+                    paragraphIndex: 0,
+                    textOffset: textOffset,
+                    scrollOffset: 0,
+                    pageIndex: 0,
+                    totalPages: 5,
+                    progressPercent: 0.2,
+                    fontSize: 19,
+                    lineHeight: 1.6,
+                    screenSize: ReaderScreenSize(width: 390, height: 844),
+                    readingMode: .scroll,
+                    updatedAt: updatedAt
+                ),
+                isInBookshelf: true
+            )
+        }
+
+        // 1. 正常听书推进（t=100 -> t=200）：原子回写成功，保留原排版样式（fontSize/lineHeight/readingMode）。
+        try await progressRepo.save(makeReadingEntry(
+            sourceID: "src-a",
+            chapterIndex: 1,
+            chapterSlug: "ch-2",
+            textOffset: 100,
+            updatedAt: t100
+        ))
+        XCTAssertEqual(didSaveCounter.value, 1)
+
+        let syncedNormal = try await syncUseCase.execute(ReadAloudProgressEntry(
+            bookID: bookID,
+            sourceID: "src-a",
+            chapterID: "ch-3",
+            chapterURL: "https://fixture.invalid/books/tts-race/ch-3",
+            chapterTitle: "章节 ch-3",
+            chapterIndex: 2,
+            textOffset: 600,
+            chapterLength: 1_200,
+            updatedAt: t200
+        ))
+        XCTAssertTrue(syncedNormal)
+        XCTAssertEqual(didSaveCounter.value, 2)
+        let afterNormal = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        XCTAssertEqual(afterNormal.chapterURL, "https://fixture.invalid/books/tts-race/ch-3")
+        XCTAssertEqual(afterNormal.locator?.textOffset, 600)
+        XCTAssertEqual(afterNormal.locator?.progressPercent ?? 0, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(afterNormal.locator?.fontSize, 19)
+        XCTAssertEqual(afterNormal.locator?.readingMode, .scroll)
+
+        // 2. 同秒竞态（阅读器已在 t=200 翻到 ch-4 textOffset=50，旧听书快照同样携带 t=200 试图写回 ch-3）：
+        //    过去 fetch+save(.local >=) 会误覆盖同秒阅读进度；单事务严格 > 校验必须拒绝覆盖。
+        try await progressRepo.save(makeReadingEntry(
+            sourceID: "src-a",
+            chapterIndex: 3,
+            chapterSlug: "ch-4",
+            textOffset: 50,
+            updatedAt: t200
+        ))
+        let savesAfterReaderAt200 = didSaveCounter.value
+
+        let equalTimestampSynced = try await syncUseCase.execute(ReadAloudProgressEntry(
+            bookID: bookID,
+            sourceID: "src-a",
+            chapterID: "ch-3",
+            chapterURL: "https://fixture.invalid/books/tts-race/ch-3",
+            chapterTitle: "章节 ch-3",
+            chapterIndex: 2,
+            textOffset: 900,
+            chapterLength: 1_200,
+            updatedAt: t200
+        ))
+        XCTAssertFalse(equalTimestampSynced, "同时间戳听书快照不得覆盖用户刚保存的阅读进度")
+        XCTAssertEqual(didSaveCounter.value, savesAfterReaderAt200)
+        let preservedAt200 = try XCTUnwrap(try await progressRepo.fetch(bookID: bookID))
+        XCTAssertEqual(preservedAt200.chapterURL, "https://fixture.invalid/books/tts-race/ch-4")
+        XCTAssertEqual(preservedAt200.locator?.textOffset, 50)
+
+        // 3. 阅读进度更新到 t=300 后，t=250 的旧听书回写被拒绝。
+        try await progressRepo.save(makeReadingEntry(
+            sourceID: "src-a",
+            chapterIndex: 4,
+            chapterSlug: "ch-5",
+            textOffset: 80,
+            updatedAt: t300
+        ))
+        let savesAfterReaderAt300 = didSaveCounter.value
+        let olderSynced = try await syncUseCase.execute(ReadAloudProgressEntry(
+            bookID: bookID,
+            sourceID: "src-a",
+            chapterID: "ch-3",
+            chapterURL: "https://fixture.invalid/books/tts-race/ch-3",
+            chapterTitle: "章节 ch-3",
+            chapterIndex: 2,
+            textOffset: 950,
+            updatedAt: t200.addingTimeInterval(50)
+        ))
+        XCTAssertFalse(olderSynced)
+        XCTAssertEqual(didSaveCounter.value, savesAfterReaderAt300)
+
+        // 4. 换源后（库内 sourceID 为 src-b），旧源 src-a 的更晚听书进度（t=400）亦被拒绝。
+        try await progressRepo.save(makeReadingEntry(
+            sourceID: "src-b",
+            chapterIndex: 4,
+            chapterSlug: "ch-5-new",
+            textOffset: 80,
+            updatedAt: t300
+        ))
+        let savesAfterSwitch = didSaveCounter.value
+        let mismatchedSourceSynced = try await syncUseCase.execute(ReadAloudProgressEntry(
+            bookID: bookID,
+            sourceID: "src-a",
+            chapterID: "ch-6",
+            chapterURL: "https://fixture.invalid/books/tts-race/ch-6",
+            chapterTitle: "章节 ch-6",
+            chapterIndex: 5,
+            textOffset: 300,
+            updatedAt: t300.addingTimeInterval(100)
+        ))
+        XCTAssertFalse(mismatchedSourceSynced, "换源前旧书源的听书快照不得写回新书源进度")
+        XCTAssertEqual(didSaveCounter.value, savesAfterSwitch)
+
+        await database.closeForAppReset()
+    }
+
+    // MARK: - B08: 在线书移出书架会话隔离时序、多表全清、墓碑防回魂与共享封面保护
+
+    func testB08OnlineBookRemovalOrdersSessionAbandonClearsAllTablesBlocksResurrectionAndProtectsSharedCover() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b08-online-remove")
+        defer { cleanup() }
+
+        let progressRepo = SQLiteProgressRepository(database: database)
+        let extraRepo = SQLiteBookExtraRepository(database: database)
+        let cacheRepo = SQLiteCacheRepository(database: database)
+        let bookmarkRepo = SQLiteBookmarkRepository(database: database)
+        let annotationRepo = SQLiteBookAnnotationRepository(database: database)
+        let readAloudRepo = SQLiteReadAloudProgressRepository(database: database)
+        let comicProgressRepo = SQLiteComicReadingProgressRepository(database: database)
+        let comicManifestRepo = SQLiteComicManifestRepository(database: database)
+
+        let events = LockedStringArray()
+        let didRemoveCounter = LockedCounter()
+        let baseRemovalRepo = SQLiteBookshelfRemovalRepository(
+            database: database,
+            didRemove: { didRemoveCounter.increment() }
+        )
+        let tracedRemovalRepo = TracedBookshelfRemovalRepository(base: baseRemovalRepo) { bookID in
+            events.append("dbRemove:\(bookID)")
+        }
+
+        let sharedCoverName = "b08-shared-\(UUID().uuidString).jpg"
+        let orphanCoverName = "b08-orphan-\(UUID().uuidString).jpg"
+        try FileManager.default.createDirectory(at: BookCustomCoverFiles.root, withIntermediateDirectories: true)
+        let sharedCoverURL = try XCTUnwrap(BookCustomCoverFiles.url(for: sharedCoverName))
+        let orphanCoverURL = try XCTUnwrap(BookCustomCoverFiles.url(for: orphanCoverName))
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: sharedCoverURL)
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: orphanCoverURL)
+        defer {
+            try? FileManager.default.removeItem(at: sharedCoverURL)
+            try? FileManager.default.removeItem(at: orphanCoverURL)
+        }
+
+        let now = Date(timeIntervalSince1970: 1_736_030_000)
+        let targetBookID = "src::https://fixture.invalid/books/remove-target"
+        let siblingBookID = "src-2::https://fixture.invalid/books/remove-sibling"
+        let uniqueCoverBookID = "src::https://fixture.invalid/books/remove-orphan-cover"
+        let chapterURL = "https://fixture.invalid/books/remove-target/ch-1"
+
+        // 写入目标书的全部 8 张关联表数据（最后一张为墓碑表）
+        let comicLocator = ComicReaderLocator(
+            bookID: targetBookID,
+            sourceID: "src",
+            chapterID: "ch-1",
+            chapterURL: chapterURL,
+            chapterTitle: "第一章",
+            chapterIndex: 0,
+            pageIndex: 2,
+            pageCount: 10,
+            progressInPage: 0,
+            mode: ComicReadingMode.page.rawValue,
+            updatedAt: now
+        )
+        let targetGeneral = ReadingProgressEntry(
+            bookID: targetBookID,
+            bookTitle: "待删书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: chapterURL,
+            chapterTitle: "第一章",
+            offset: 0,
+            createdAt: now,
+            updatedAt: now,
+            locator: nil,
+            isInBookshelf: true
+        )
+        _ = try await comicProgressRepo.saveAtomic(locator: comicLocator, generalProgress: targetGeneral)
+        try await comicManifestRepo.save(ComicChapterManifest(
+            bookID: targetBookID,
+            sourceID: "src",
+            chapterID: "ch-1",
+            chapterURL: chapterURL,
+            chapterIndex: 0,
+            title: "第一章",
+            revision: "rev-1",
+            pages: []
+        ))
+        try await extraRepo.save(BookExtraEntry(bookID: targetBookID, customCover: sharedCoverName, groupID: "g1"))
+        try await cacheRepo.saveBookshelfCatalogSummary(BookshelfCatalogSummary(
+            bookID: targetBookID,
+            sourceID: "src",
+            cacheChapterListURL: "https://fixture.invalid/books/remove-target/toc",
+            cacheFetchedAt: now.timeIntervalSince1970,
+            chapterCount: 12,
+            latestChapterTitle: "第十二章",
+            catalogURL: "https://fixture.invalid/books/remove-target/toc"
+        ))
+        try await bookmarkRepo.save(BookmarkEntry(
+            bookID: targetBookID,
+            bookTitle: "待删书",
+            chapterURL: chapterURL,
+            chapterTitle: "第一章",
+            pageIndex: 0,
+            createdAt: now,
+            updatedAt: now
+        ))
+        try await annotationRepo.save(BookAnnotationEntry(
+            bookID: targetBookID,
+            chapterURL: chapterURL,
+            chapterTitle: "第一章",
+            utf16Location: 0,
+            utf16Length: 4,
+            quoteText: "测试批注"
+        ))
+        try await readAloudRepo.save(ReadAloudProgressEntry(
+            bookID: targetBookID,
+            sourceID: "src",
+            chapterID: "ch-1",
+            chapterURL: chapterURL,
+            chapterTitle: "第一章",
+            chapterIndex: 0,
+            textOffset: 120,
+            updatedAt: now
+        ))
+
+        // 另一本换源残留/兄弟记录共享 sharedCoverName；第三本书独占 orphanCoverName
+        try await progressRepo.save(ReadingProgressEntry(
+            bookID: siblingBookID,
+            bookTitle: "共享封面兄弟书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: chapterURL,
+            chapterTitle: "第一章",
+            offset: 0,
+            createdAt: now,
+            updatedAt: now,
+            locator: nil,
+            isInBookshelf: true
+        ))
+        try await extraRepo.save(BookExtraEntry(bookID: siblingBookID, customCover: sharedCoverName))
+
+        try await progressRepo.save(ReadingProgressEntry(
+            bookID: uniqueCoverBookID,
+            bookTitle: "独占封面书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: chapterURL,
+            chapterTitle: "第一章",
+            offset: 0,
+            createdAt: now,
+            updatedAt: now,
+            locator: nil,
+            isInBookshelf: true
+        ))
+        try await extraRepo.save(BookExtraEntry(bookID: uniqueCoverBookID, customCover: orphanCoverName))
+
+        let removeUseCase = RemoveBookFromBookshelfUseCase(
+            repository: tracedRemovalRepo,
+            bookExtraRepository: extraRepo,
+            comicProgressRepository: comicProgressRepo,
+            abandonReadAloudSession: { bookID in
+                events.append("abandon:\(bookID)")
+            }
+        )
+
+        // 1. 删除目标书：会话隔离严格先于仓储事务删除，关联表全清，共享封面保留。
+        try await removeUseCase.execute(bookID: targetBookID)
+        XCTAssertEqual(events.values, ["abandon:\(targetBookID)", "dbRemove:\(targetBookID)"])
+        XCTAssertEqual(didRemoveCounter.value, 1)
+
+        let deletedProgress = try await progressRepo.fetch(bookID: targetBookID)
+        let deletedExtra = try await extraRepo.fetch(bookID: targetBookID)
+        let deletedSummary = try await cacheRepo.fetchBookshelfCatalogSummary(bookID: targetBookID)
+        let deletedBookmarks = try await bookmarkRepo.fetch(bookID: targetBookID)
+        let deletedAnnotations = try await annotationRepo.fetch(bookID: targetBookID)
+        let deletedReadAloud = try await readAloudRepo.fetch(bookID: targetBookID)
+        let deletedComicProgress = try await comicProgressRepo.fetch(bookID: targetBookID)
+        let deletedComicManifest = try await comicManifestRepo.fetch(sourceID: "src", chapterURL: chapterURL, bookID: targetBookID)
+
+        XCTAssertNil(deletedProgress)
+        XCTAssertNil(deletedExtra)
+        XCTAssertNil(deletedSummary)
+        XCTAssertTrue(deletedBookmarks.isEmpty)
+        XCTAssertTrue(deletedAnnotations.isEmpty)
+        XCTAssertNil(deletedReadAloud)
+        XCTAssertNil(deletedComicProgress)
+        XCTAssertNil(deletedComicManifest)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sharedCoverURL.path), "仍被他书引用的自定义封面文件不得误删")
+
+        // 2. 墓碑防回魂：删书事务提交后迟到的听书进度保存与听书回写阅读进度均被墓碑拦截。
+        let lateListening = ReadAloudProgressEntry(
+            bookID: targetBookID,
+            sourceID: "src",
+            chapterID: "ch-2",
+            chapterURL: "https://fixture.invalid/books/remove-target/ch-2",
+            chapterTitle: "第二章",
+            chapterIndex: 1,
+            textOffset: 360,
+            updatedAt: now.addingTimeInterval(500)
+        )
+        try await readAloudRepo.save(lateListening)
+        let resurrectedReadAloud = try await readAloudRepo.fetch(bookID: targetBookID)
+        XCTAssertNil(resurrectedReadAloud, "墓碑生效期间迟到的听书保存必须被丢弃")
+
+        let syncUseCase = SyncReadingProgressFromReadAloudUseCase(progressRepository: progressRepo)
+        let lateSynced = try await syncUseCase.execute(lateListening)
+        XCTAssertFalse(lateSynced, "墓碑生效期间迟到的听书回写不得复活阅读进度")
+
+        // 显式 revive（新一轮起听）后才解除墓碑
+        try await readAloudRepo.revive(bookID: targetBookID)
+        try await readAloudRepo.save(lateListening)
+        let revivedReadAloud = try await readAloudRepo.fetch(bookID: targetBookID)
+        XCTAssertEqual(revivedReadAloud?.textOffset, 360)
+
+        // 3. 删除独占封面书：无任何记录再引用时清理磁盘封面文件。
+        try await removeUseCase.execute(bookID: uniqueCoverBookID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanCoverURL.path), "无引用的孤儿自定义封面文件应被清理")
+
+        await database.closeForAppReset()
+    }
+
+    // MARK: - B08: 本地书删除主存储与附属表分离容错
+
+    func testB08LocalBookRemovalSeparatesPrimaryStoreFromAuxiliaryCleanupAndReportsPartialFailure() async throws {
+        let (database, cleanup) = try makeTempDatabase(prefix: "b08-local-remove")
+        defer { cleanup() }
+
+        let readAloudRepo = SQLiteReadAloudProgressRepository(database: database)
+        let baseBookmarkRepo = SQLiteBookmarkRepository(database: database)
+        let failingBookmarkRepo = FailingBookmarkRemovalRepository(
+            base: baseBookmarkRepo,
+            injectedError: ReaderError.storageFailure("书签表锁冲突")
+        )
+        let annotationRepo = SQLiteBookAnnotationRepository(database: database)
+
+        let now = Date(timeIntervalSince1970: 1_736_040_000)
+        let localID = "local:" + String(repeating: "e", count: 64)
+        try await readAloudRepo.save(ReadAloudProgressEntry(
+            bookID: localID,
+            sourceID: "local",
+            chapterID: "ch-1",
+            chapterURL: "ch-1",
+            chapterTitle: "第一章",
+            chapterIndex: 0,
+            textOffset: 200,
+            updatedAt: now
+        ))
+        try await baseBookmarkRepo.save(BookmarkEntry(
+            bookID: localID,
+            bookTitle: "本地测试书",
+            chapterURL: "ch-1",
+            chapterTitle: "第一章",
+            pageIndex: 0,
+            createdAt: now,
+            updatedAt: now
+        ))
+        try await annotationRepo.save(BookAnnotationEntry(
+            bookID: localID,
+            chapterURL: "ch-1",
+            chapterTitle: "第一章",
+            utf16Location: 0,
+            utf16Length: 4,
+            quoteText: "本地批注"
+        ))
+
+        let events = LockedStringArray()
+        let useCaseWithBookmarkFailure = RemoveLocalBookUseCase(
+            readAloudProgressRepository: readAloudRepo,
+            bookmarkRepository: failingBookmarkRepo,
+            bookAnnotationRepository: annotationRepo,
+            abandonReadAloudSession: { bookID in
+                events.append("abandon:\(bookID)")
+            }
+        )
+
+        // 1. 主存储（LocalBookLibrary）删除失败：绝不提前删光 SQLite 书签/批注/听书进度。
+        let abortedOutcome = await useCaseWithBookmarkFailure.execute(localReadAloudBookID: localID) {
+            events.append("libraryRemoveFailed")
+            return false
+        }
+        XCTAssertEqual(abortedOutcome, LocalBookRemovalOutcome(removedFromLibrary: false, auxiliaryCleanupError: nil))
+        XCTAssertEqual(events.values, ["abandon:\(localID)", "libraryRemoveFailed"])
+        let preservedReadAloud = try await readAloudRepo.fetch(bookID: localID)
+        let preservedBookmarks = try await baseBookmarkRepo.fetch(bookID: localID)
+        let preservedAnnotations = try await annotationRepo.fetch(bookID: localID)
+        XCTAssertNotNil(preservedReadAloud)
+        XCTAssertEqual(preservedBookmarks.count, 1)
+        XCTAssertEqual(preservedAnnotations.count, 1)
+
+        // 2. 主存储删除成功，单张附属表（书签）抛错：
+        //    其余附属表（听书墓碑+删除、批注删除）仍继续完成，且明确返回 auxiliaryCleanupError 绝不静默吞错。
+        let partialOutcome = await useCaseWithBookmarkFailure.execute(localReadAloudBookID: localID) {
+            events.append("libraryRemoveSucceeded")
+            return true
+        }
+        XCTAssertTrue(partialOutcome.removedFromLibrary)
+        XCTAssertTrue(partialOutcome.auxiliaryCleanupError?.contains("书签表锁冲突") == true)
+        let cleanedReadAloud = try await readAloudRepo.fetch(bookID: localID)
+        let cleanedAnnotations = try await annotationRepo.fetch(bookID: localID)
+        let remainingBookmarks = try await baseBookmarkRepo.fetch(bookID: localID)
+        XCTAssertNil(cleanedReadAloud, "书签表清理失败不应阻断听书进度清理")
+        XCTAssertTrue(cleanedAnnotations.isEmpty, "书签表清理失败不应阻断批注清理")
+        XCTAssertEqual(remainingBookmarks.count, 1)
+
+        // 3. 故障恢复后对同一 ID 重试清理：幂等完成剩余书签删除，错误归零。
+        await failingBookmarkRepo.setInjectedError(nil)
+        let retryOutcome = await useCaseWithBookmarkFailure.execute(localReadAloudBookID: localID) {
+            true
+        }
+        XCTAssertEqual(retryOutcome, LocalBookRemovalOutcome(removedFromLibrary: true, auxiliaryCleanupError: nil))
+        let bookmarksAfterRetry = try await baseBookmarkRepo.fetch(bookID: localID)
+        XCTAssertTrue(bookmarksAfterRetry.isEmpty)
+
+        await database.closeForAppReset()
+    }
+
+    // MARK: - Helpers
+
+    private func makeTempDatabase(prefix: String) throws -> (Database, () -> Void) {
+        let filename = "\(prefix)-\(UUID().uuidString).sqlite"
+        let directory = try XCTUnwrap(
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ).appendingPathComponent("mtsk", isDirectory: true)
+        let database = Database(filename: filename)
+        let cleanup = {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent(filename + suffix))
+            }
+        }
+        return (database, cleanup)
+    }
+}
+
+// MARK: - Thread-Safe Test Probes
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func increment() {
+        lock.lock()
+        storage += 1
+        lock.unlock()
+    }
+}
+
+private final class LockedStringBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: String?
+
+    init(_ initial: String?) {
+        self.storage = initial
+    }
+
+    var value: String? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+        set {
+            lock.lock()
+            storage = newValue
+            lock.unlock()
+        }
+    }
+}
+
+private final class LockedStringArray: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String] = []
+
+    var values: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func append(_ element: String) {
+        lock.lock()
+        storage.append(element)
+        lock.unlock()
+    }
+}
+
+private actor TracedBookshelfRemovalRepository: BookshelfRemovalRepositoryProtocol {
+    private let base: any BookshelfRemovalRepositoryProtocol
+    private let onRemove: @Sendable (String) -> Void
+
+    init(
+        base: any BookshelfRemovalRepositoryProtocol,
+        onRemove: @escaping @Sendable (String) -> Void
+    ) {
+        self.base = base
+        self.onRemove = onRemove
+    }
+
+    func remove(bookID: String) async throws {
+        onRemove(bookID)
+        try await base.remove(bookID: bookID)
+    }
+}
+
+private actor FailingBookmarkRemovalRepository: BookmarkRepositoryProtocol {
+    private let base: any BookmarkRepositoryProtocol
+    private var injectedError: ReaderError?
+
+    init(base: any BookmarkRepositoryProtocol, injectedError: ReaderError?) {
+        self.base = base
+        self.injectedError = injectedError
+    }
+
+    func setInjectedError(_ error: ReaderError?) {
+        injectedError = error
+    }
+
+    func fetch(bookID: String) async throws -> [BookmarkEntry] {
+        try await base.fetch(bookID: bookID)
+    }
+
+    func fetchAll() async throws -> [BookmarkEntry] {
+        try await base.fetchAll()
+    }
+
+    func removeBook(bookID: String) async throws {
+        if let injectedError {
+            throw injectedError
+        }
+        try await base.removeBook(bookID: bookID)
+    }
+
+    func exists(bookID: String, chapterURL: String) async throws -> Bool {
+        try await base.exists(bookID: bookID, chapterURL: chapterURL)
+    }
+
+    func save(_ entry: BookmarkEntry) async throws {
+        try await base.save(entry)
+    }
+
+    func remove(bookID: String, chapterURL: String) async throws {
+        try await base.remove(bookID: bookID, chapterURL: chapterURL)
+    }
+
+    func exists(bookID: String, chapterURL: String, pageIndex: Int) async throws -> Bool {
+        try await base.exists(bookID: bookID, chapterURL: chapterURL, pageIndex: pageIndex)
+    }
+
+    func remove(bookID: String, chapterURL: String, pageIndex: Int, utf16Offset: Int) async throws {
+        try await base.remove(bookID: bookID, chapterURL: chapterURL, pageIndex: pageIndex, utf16Offset: utf16Offset)
+    }
+
+    func remove(bookID: String, chapterURL: String, utf16Offset: Int) async throws {
+        try await base.remove(bookID: bookID, chapterURL: chapterURL, utf16Offset: utf16Offset)
+    }
+}
