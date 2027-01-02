@@ -323,7 +323,7 @@ private struct ReaderScreen: View {
     @AppStorage(ReaderTimedKeepScreenOn.storageKey) private var keepScreenOnMinutes = 0
     @AppStorage(ReaderBottomMenuConfiguration.storageKey) private var bottomMenuConfiguration = ""
     @State private var sourceSwitchTask: Task<Void, Never>?
-    @State private var sourceSearchLaunchTask: Task<Void, Never>?
+    @State private var sourceSearchLaunchCoordinator = AlternativeSourceSearchLaunchCoordinator()
     @State private var isPreparingSourceSwitchSearch = false
     @State private var sourceSwitchingSourceID: String?
     @State private var lanSyncJumpTask: Task<Void, Never>?
@@ -1192,9 +1192,7 @@ private struct ReaderScreen: View {
             pendingEdgeRecenter = nil
             sourceSwitchTask?.cancel()
             sourceSwitchTask = nil
-            sourceSearchLaunchTask?.cancel()
-            sourceSearchLaunchTask = nil
-            isPreparingSourceSwitchSearch = false
+            cancelSourceSwitchSearchLaunch(cancelRunningSearch: true)
             sourceSwitchingSourceID = nil
             lanSyncJumpTask?.cancel()
             lanSyncJumpTask = nil
@@ -4035,30 +4033,22 @@ private struct ReaderScreen: View {
                 get: { relaxSourceAuthorMatch },
                 set: { newValue in
                     relaxSourceAuthorMatch = newValue
-                    Task { await viewModel.loadAlternativeSources(forceRefresh: true) }
+                    scheduleSourceSwitchSearch(forceRefresh: true)
                 }
             ),
             onStopSearch: {
-                sourceSearchLaunchTask?.cancel()
-                sourceSearchLaunchTask = nil
-                isPreparingSourceSwitchSearch = false
-                viewModel.cancelAlternativeSourceSearch()
+                cancelSourceSwitchSearchLaunch(cancelRunningSearch: true)
             },
             onCancelSwitch: {
                 sourceSwitchCancellationMessage = "已取消换源"
                 sourceSwitchTask?.cancel()
             },
             onReload: {
-                sourceSearchLaunchTask?.cancel()
-                sourceSearchLaunchTask = nil
-                isPreparingSourceSwitchSearch = false
-                Task {
-                    await viewModel.loadAlternativeSources(forceRefresh: true)
-                }
+                scheduleSourceSwitchSearch(forceRefresh: true)
             },
             onSelectSource: { source in
                 guard !viewModel.isSwitchingSource else { return }
-                viewModel.cancelAlternativeSourceSearch()
+                cancelSourceSwitchSearchLaunch(cancelRunningSearch: true)
                 sourceSwitchTask?.cancel()
                 sourceSwitchCancellationMessage = "已取消换源"
                 sourceSwitchingSourceID = source.id
@@ -4107,11 +4097,12 @@ private struct ReaderScreen: View {
                     dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in Task { await showToast(message) } },
                     onCompleted: {
+                        guard activePanel == .sourceSwitch else { return }
                         if !viewModel.isLoadingSources,
                            viewModel.unmatchedAlternativeSources.contains(where: { $0.sourceID == sourceID }) {
                             await viewModel.retryUnmatchedAlternativeSource(sourceID: sourceID)
                         } else {
-                            await viewModel.loadAlternativeSources(forceRefresh: true)
+                            scheduleSourceSwitchSearch(forceRefresh: true)
                         }
                     }
                 )
@@ -4126,11 +4117,12 @@ private struct ReaderScreen: View {
                         try await viewModel.disableAlternativeSource(sourceID: sourceID)
                     },
                     onCompleted: {
+                        guard activePanel == .sourceSwitch else { return }
                         if !viewModel.isLoadingSources,
                            viewModel.unmatchedAlternativeSources.contains(where: { $0.sourceID == sourceID }) {
                             await viewModel.retryUnmatchedAlternativeSource(sourceID: sourceID)
                         } else {
-                            await viewModel.loadAlternativeSources(forceRefresh: true)
+                            scheduleSourceSwitchSearch(forceRefresh: true)
                         }
                     }
                 )
@@ -4156,6 +4148,27 @@ private struct ReaderScreen: View {
             }
         )
         .onDisappear {
+            cancelSourceSwitchSearchLaunch(cancelRunningSearch: true)
+        }
+    }
+
+    private func scheduleSourceSwitchSearch(
+        forceRefresh: Bool,
+        delayNanoseconds: UInt64 = 0
+    ) {
+        sourceSearchLaunchCoordinator.schedule(
+            delayNanoseconds: delayNanoseconds,
+            isPanelStillOpen: { activePanel == .sourceSwitch },
+            onPreparingChanged: { isPreparingSourceSwitchSearch = $0 },
+            operation: {
+                await viewModel.loadAlternativeSources(forceRefresh: forceRefresh)
+            }
+        )
+    }
+
+    private func cancelSourceSwitchSearchLaunch(cancelRunningSearch: Bool) {
+        sourceSearchLaunchCoordinator.cancelPending { isPreparingSourceSwitchSearch = $0 }
+        if cancelRunningSearch {
             viewModel.cancelAlternativeSourceSearch()
         }
     }
@@ -6164,12 +6177,7 @@ private struct ReaderScreen: View {
             closeCatalogToReading()
             return
         }
-        sourceSearchLaunchTask?.cancel()
-        sourceSearchLaunchTask = nil
-        isPreparingSourceSwitchSearch = false
-        if closingPanel == .sourceSwitch {
-            viewModel.cancelAlternativeSourceSearch()
-        }
+        cancelSourceSwitchSearchLaunch(cancelRunningSearch: closingPanel == .sourceSwitch)
         let animation = panelState.closingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
         var transition = 0
         withAnimation(animation) {
@@ -6194,9 +6202,8 @@ private struct ReaderScreen: View {
         let preservesJumpBackdrop = panel == .sourceSwitch && isSwitchingSourceFromCatalogJump
         if catalogJumpTitle != nil, !preservesJumpBackdrop { cancelCatalogJump() }
         if panel != .sourceSwitch {
-            sourceSearchLaunchTask?.cancel()
-            sourceSearchLaunchTask = nil
-            isPreparingSourceSwitchSearch = false
+            let wasSourceSwitchOpen = activePanel == .sourceSwitch || renderedPanel == .sourceSwitch
+            cancelSourceSwitchSearchLaunch(cancelRunningSearch: wasSourceSwitchOpen)
         }
         if panel == .catalog {
             pendingCatalogJumpSourceSwitch = nil
@@ -6217,20 +6224,11 @@ private struct ReaderScreen: View {
             isCatalogInteractiveDismissing = false
         }
         if panel == .sourceSwitch {
-            sourceSearchLaunchTask?.cancel()
-            isPreparingSourceSwitchSearch = true
-            sourceSearchLaunchTask = Task { @MainActor in
-                // 等换源面板进场动画基本落稳后再并发查询书源，避免飞行模式瞬间密集报错拖垮进场帧率。
-                if !reduceMotion {
-                    try? await Task.sleep(nanoseconds: 260_000_000)
-                }
-                guard !Task.isCancelled, activePanel == .sourceSwitch else {
-                    isPreparingSourceSwitchSearch = false
-                    return
-                }
-                isPreparingSourceSwitchSearch = false
-                await viewModel.loadAlternativeSources()
-            }
+            // 等换源面板进场动画基本落稳后再并发查询书源，避免飞行模式瞬间密集报错拖垮进场帧率。
+            scheduleSourceSwitchSearch(
+                forceRefresh: false,
+                delayNanoseconds: reduceMotion ? 0 : 260_000_000
+            )
         }
         panelContentDirection = panelNavigation.open(panel, asDetail: returningToParent || (panel.isSettingsDetail && activePanel != nil))
         let animation = panelState.openingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
@@ -6272,12 +6270,7 @@ private struct ReaderScreen: View {
             closeCatalogToReading()
             return
         }
-        sourceSearchLaunchTask?.cancel()
-        sourceSearchLaunchTask = nil
-        isPreparingSourceSwitchSearch = false
-        if closingPanel == .sourceSwitch {
-            viewModel.cancelAlternativeSourceSearch()
-        }
+        cancelSourceSwitchSearchLaunch(cancelRunningSearch: closingPanel == .sourceSwitch)
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
         let animation = panelState.closingAnimation(reduceMotion: reduceMotion, isFullScreen: false)

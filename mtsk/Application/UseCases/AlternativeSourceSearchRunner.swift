@@ -187,3 +187,58 @@ final class AlternativeSourceSearchRunner {
         }
     }
 }
+
+/// 统一管理换源面板所有搜源启动入口（进场缓冲、重新搜索、放宽作者匹配、登录/过盾回流）的
+/// 可取消启动任务与代次校验：任意取消或关闭面板操作都会递增代次并取消排队任务，
+/// 防止尚未获得主执行域的旧任务在面板关闭后越过取消拦截重新发起搜源。
+@MainActor
+final class AlternativeSourceSearchLaunchCoordinator {
+    private(set) var generation: UInt64 = 0
+    private var launchTask: Task<Void, Never>?
+    private var activeToken: UUID?
+
+    func schedule(
+        delayNanoseconds: UInt64 = 0,
+        isPanelStillOpen: @escaping @MainActor () -> Bool,
+        onPreparingChanged: (@MainActor (Bool) -> Void)? = nil,
+        operation: @escaping @MainActor () async -> Void
+    ) {
+        cancelPending(onPreparingChanged: onPreparingChanged)
+        generation &+= 1
+        let expectedGeneration = generation
+        let token = UUID()
+        activeToken = token
+        if delayNanoseconds > 0 {
+            onPreparingChanged?(true)
+        }
+        launchTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.activeToken == token {
+                    self.launchTask = nil
+                    self.activeToken = nil
+                    onPreparingChanged?(false)
+                }
+            }
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.generation == expectedGeneration,
+                  self.activeToken == token,
+                  isPanelStillOpen() else {
+                return
+            }
+            onPreparingChanged?(false)
+            await operation()
+        }
+    }
+
+    func cancelPending(onPreparingChanged: (@MainActor (Bool) -> Void)? = nil) {
+        generation &+= 1
+        activeToken = nil
+        launchTask?.cancel()
+        launchTask = nil
+        onPreparingChanged?(false)
+    }
+}

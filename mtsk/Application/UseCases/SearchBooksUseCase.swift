@@ -920,6 +920,7 @@ struct SearchBooksUseCase {
                 }
             }
         }
+        try Task.checkCancellation()
         } catch is CancellationError {
             // 用户停止或重搜中断时，若本轮已有其他源成功（非断网），仍将已回报的失败/超时源记入健康账，
             // 避免问题坏源在下次「重新搜索」时继续排在最前面拖死队列。
@@ -928,7 +929,6 @@ struct SearchBooksUseCase {
             }
             throw CancellationError()
         }
-        try Task.checkCancellation()
 
         // 截止慢源记账：合成 [slow] 失败报告进 allReports，健康记账
         // （连续计数 + 成功率）与日志口径与普通失败一致、消息可区分；
