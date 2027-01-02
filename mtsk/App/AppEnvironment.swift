@@ -490,8 +490,10 @@ enum LANOnlineChapterSyncResolver {
                 return .jumpToChapter(matched)
             }
             if candidates.count > 1 {
-                // 同源目录出现重复或归一化后相同的 URL：禁止走当前章 URL 快路径，必须经 title 或目录版本消歧；
-                // 若消歧目标在当前目录内仍共享重复 `ChapterItem.id`，底层 ReaderStore 无法安全寻址，拒绝跳转。
+                // 同源目录出现重复或归一化后相同的 URL：底层正文请求的磁盘缓存与在途键都按
+                // 归一化 URL 寻址（ChapterCacheEntry.id / ChapterContentInFlightStore.key），
+                // 不同原始 URL 的章节无法保证正文身份可区分，因此不得跨章跳转；
+                // 仅在目标唯一命中当前章自身时允许视为同章，其余一律拒跳/仅提示。
                 let normalizedEventTitle = normalizedBookMatchText(event.chapterTitle)
                 let titleMatches = normalizedEventTitle.isEmpty
                     ? []
@@ -500,9 +502,10 @@ enum LANOnlineChapterSyncResolver {
                     guard hasUniqueAddressableID(matched) else {
                         return unaddressableResolution()
                     }
-                    return isSameDisambiguatedChapter(matched)
-                        ? .sameChapter(currentChapter)
-                        : .jumpToChapter(matched)
+                    if isSameDisambiguatedChapter(matched) {
+                        return .sameChapter(currentChapter)
+                    }
+                    return unaddressableResolution()
                 }
                 if let eventVersion = event.catalogVersion,
                    eventVersion == catalogVersion(for: chapters) {
@@ -522,9 +525,10 @@ enum LANOnlineChapterSyncResolver {
                             guard hasUniqueAddressableID(exact) else {
                                 return .ambiguousIdentity
                             }
-                            return isSameDisambiguatedChapter(exact)
-                                ? .sameChapter(currentChapter)
-                                : .jumpToChapter(exact)
+                            if isSameDisambiguatedChapter(exact) {
+                                return .sameChapter(currentChapter)
+                            }
+                            return .ambiguousIdentity
                         }
                     }
                 }

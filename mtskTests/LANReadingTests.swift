@@ -1714,9 +1714,9 @@ struct LANReadingTests {
         ) == .needsCatalogRefresh)
     }
 
-    /// 同源目录存在重复/归一化同 URL 时的消歧与真实 ReaderStore 接入回归：
-    /// 1) 归一化同 URL 但 `ChapterItem.id` 不同（如末尾斜杠差异）：经标题消歧后，真实 `ReaderStore.jumpToChapter`
-    ///    能准确切换到目标章并加载其正文，绝不被当前章 URL 快路径误判同章；
+    /// 同源目录存在重复/归一化同 URL 时的身份安全回归：
+    /// 1) 归一化同 URL 但原始 URL 与 `ChapterItem.id` 不同（如末尾斜杠差异）：底层正文缓存与在途请求键
+    ///    以归一化 URL 寻址，两章正文身份不可区分，必须拒绝跳转仅提示；仅事件唯一指向当前章自身时允许同章；
     /// 2) 完全相同 `ChapterItem.id`（`sourceID`/`bookUrl`/`url` 全同，无论同名或异名）：底层 `ReaderStore` 无法按 `id`
     ///    安全切换目录项，必须拒绝跳转仅提示（同版本直接 `.ambiguousIdentity`，失配/缺版本刷新一次后仍重复同样仅提示），
     ///    绝不经 `ReaderStore.jumpToChapter` 返回 `true` 后误报同步成功。
@@ -1786,8 +1786,8 @@ struct LANReadingTests {
         #expect(dupA.id != dupB.id)
 
         // 1. 归一化同 URL 但 ChapterItem.id 不同的两章：
-        //    手机在 dupA，远端事件为 dupB，绝不得被当前章 URL 快路径误判为 .sameChapter(dupA)，
-        //    并且通过真实 ReaderStore.jumpToChapter 准确切到 dupB（index=1、title=第二章 乙、正文更新）。
+        //    手机在 dupA，远端事件为 dupB；底层正文缓存/在途键按归一化 URL 寻址无法区分，
+        //    必须拒绝跨章跳转仅提示，不得误判同章，也不得加载错章正文。
         let remoteDupB = LANExternalProgressSyncEvent(
             bookID: "src-a::https://example.invalid/book",
             isLocal: false,
@@ -1796,11 +1796,11 @@ struct LANReadingTests {
             textOffset: 50,
             chapterURL: "https://example.invalid/book/dup",
             sourceID: "src-a",
-            catalogVersion: nil
+            catalogVersion: LANOnlineChapterSyncResolver.catalogVersion(for: normalizedDupCatalog)
         )
         #expect(LANOnlineChapterSyncResolver.resolve(
             event: remoteDupB, currentChapter: dupA, chapters: normalizedDupCatalog
-        ) == .jumpToChapter(dupB))
+        ) == .ambiguousIdentity)
 
         let remoteDupA = LANExternalProgressSyncEvent(
             bookID: "src-a::https://example.invalid/book",
@@ -1831,14 +1831,14 @@ struct LANReadingTests {
             await store.load()
             #expect(store.currentChapter.id == dupA.id)
             #expect(store.chapterIndex == 0)
-            #expect(store.content != nil)
+            #expect(store.content?.cleanContent.contains("第一章 甲") == true)
 
             let coordinator = LANExternalSyncCoordinator()
-            let synced = LANAsyncSignal()
             var appliedTargets: [(String, Int)] = []
             var notifyMessages: [String] = []
             var failedMessages: [String] = []
             var syncedMessages: [String] = []
+            var jumpCount = 0
 
             let action = coordinator.handleOnlineEvent(
                 event: remoteDupB,
@@ -1857,7 +1857,8 @@ struct LANReadingTests {
                     )
                 },
                 jumpToChapter: { chapter in
-                    await store.jumpToChapter(chapter)
+                    jumpCount += 1
+                    return await store.jumpToChapter(chapter)
                 },
                 applyOffsetOnCurrentChapter: { offset, isCurrent, markTransientStateCommitted in
                     guard isCurrent(), store.content != nil else { return false }
@@ -1870,21 +1871,16 @@ struct LANReadingTests {
                 onJumpFailed: { failedMessages.append($0) },
                 onSynced: { summary in
                     syncedMessages.append(summary)
-                    synced.fire()
                 }
             )
-            #expect(action == .scheduleNavigation)
-            await synced.wait()
-            #expect(store.currentChapter.id == dupB.id)
-            #expect(store.currentChapter.index == 1)
-            #expect(store.currentChapter.title == "第二章 乙")
-            #expect(store.chapterIndex == 1)
-            #expect(store.content?.cleanContent.contains("第二章 乙") == true)
-            #expect(appliedTargets.count == 1)
-            #expect(appliedTargets.first?.0 == dupB.id)
-            #expect(appliedTargets.first?.1 == 50)
-            #expect(syncedMessages == ["第二章 乙"])
-            #expect(notifyMessages.isEmpty)
+            #expect(action == .notifyOnly)
+            #expect(jumpCount == 0)
+            #expect(store.currentChapter.id == dupA.id)
+            #expect(store.currentChapter.index == 0)
+            #expect(store.content?.cleanContent.contains("第一章 甲") == true)
+            #expect(appliedTargets.isEmpty)
+            #expect(syncedMessages.isEmpty)
+            #expect(notifyMessages == ["第二章 乙"])
             #expect(failedMessages.isEmpty)
         }
 
