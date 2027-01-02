@@ -555,6 +555,19 @@ enum LANOnlineChapterSyncResolver {
         guard hasUniqueAddressableID(indexed) else {
             return unaddressableResolution()
         }
+        // 所有跳章路径共用正文地址唯一性 guard：旧事件即使未携带 chapterURL，也不能绕过
+        // 归一化同 URL 拒绝跨章跳转的约束（磁盘缓存/在途请求按归一化 URL 寻址，正文身份不可区分）。
+        let contentAddressSiblings = chapters.filter { chapter in
+            !chapter.isVolume
+                && (chapter.sourceID.isEmpty || indexed.sourceID.isEmpty || chapter.sourceID == indexed.sourceID)
+                && chapterURLMatches(chapter.url, indexed.url)
+        }
+        if contentAddressSiblings.count > 1 {
+            let isCurrentChapter = indexed.id == currentChapter.id
+                && indexed.index == currentChapter.index
+                && normalizedIndexedTitle == normalizedBookMatchText(currentChapter.title)
+            return isCurrentChapter ? .sameChapter(currentChapter) : unaddressableResolution()
+        }
         return indexed.id == currentChapter.id ? .sameChapter(currentChapter) : .jumpToChapter(indexed)
     }
 }

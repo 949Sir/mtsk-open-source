@@ -1884,6 +1884,136 @@ struct LANReadingTests {
             #expect(failedMessages.isEmpty)
         }
 
+        // 1b. 未携带 chapterURL 的旧事件也必须受归一化 URL 唯一性约束：
+        //     有匹配版本 → 直接 .ambiguousIdentity；无版本 → 刷新一次后仍重复，仅提示不跳章。
+        let normalizedDupVersion = LANOnlineChapterSyncResolver.catalogVersion(for: normalizedDupCatalog)
+        let legacyVersionedDupB = LANExternalProgressSyncEvent(
+            bookID: "src-a::https://example.invalid/book",
+            isLocal: false,
+            chapterIndex: 1,
+            chapterTitle: "第二章 乙",
+            textOffset: 50,
+            chapterURL: "",
+            sourceID: "src-a",
+            catalogVersion: normalizedDupVersion
+        )
+        let legacyUnversionedDupB = LANExternalProgressSyncEvent(
+            bookID: "src-a::https://example.invalid/book",
+            isLocal: false,
+            chapterIndex: 1,
+            chapterTitle: "第二章 乙",
+            textOffset: 50,
+            chapterURL: "",
+            sourceID: "src-a",
+            catalogVersion: nil
+        )
+        #expect(LANOnlineChapterSyncResolver.resolve(
+            event: legacyVersionedDupB, currentChapter: dupA, chapters: normalizedDupCatalog
+        ) == .ambiguousIdentity)
+        #expect(LANOnlineChapterSyncResolver.resolve(
+            event: legacyUnversionedDupB, currentChapter: dupA, chapters: normalizedDupCatalog
+        ) == .needsCatalogRefresh)
+
+        do {
+            let refreshCounter = LANReaderStoreCatalogRefreshCounter()
+            let store = makeRealReaderStore(
+                bookID: "src-a::https://example.invalid/book",
+                initialChapter: dupA,
+                chapters: normalizedDupCatalog,
+                refreshedChapters: normalizedDupCatalog,
+                refreshCounter: refreshCounter
+            )
+            defer { store.stopAutoSave() }
+            await store.load()
+            #expect(store.currentChapter.id == dupA.id)
+            #expect(store.content?.cleanContent.contains("第一章 甲") == true)
+
+            let coordinator = LANExternalSyncCoordinator()
+            let legacyNotified = LANAsyncSignal()
+            var notifyMessages: [String] = []
+            var failedMessages: [String] = []
+            var syncedMessages: [String] = []
+            var appliedCount = 0
+            var jumpCount = 0
+
+            let versionedAction = coordinator.handleOnlineEvent(
+                event: legacyVersionedDupB,
+                currentChapter: { store.currentChapter },
+                chapters: { store.chapters },
+                currentTextOffset: { 0 },
+                isCurrentPageSettledOnCurrentChapter: { true },
+                isBlockedByLocalMode: false,
+                cancelPendingLocalSaves: { store.discardConfirmedProgressForExternalSync() },
+                prepareForNavigation: {},
+                refreshCatalog: { url, title, onCommitted in
+                    await store.refreshCatalogForExternalSync(
+                        preferredChapterURL: url,
+                        preferredChapterTitle: title,
+                        onCatalogCommitted: onCommitted
+                    )
+                },
+                jumpToChapter: { chapter in
+                    jumpCount += 1
+                    return await store.jumpToChapter(chapter)
+                },
+                applyOffsetOnCurrentChapter: { _, _, _ in
+                    appliedCount += 1
+                    return true
+                },
+                isReaderStillActive: { true },
+                onNotifyOnly: { notifyMessages.append($0) },
+                onJumpFailed: { failedMessages.append($0) },
+                onSynced: { syncedMessages.append($0) }
+            )
+            #expect(versionedAction == .notifyOnly)
+            #expect(await refreshCounter.count == 0)
+            #expect(notifyMessages == ["第二章 乙"])
+            #expect(jumpCount == 0)
+
+            let unversionedAction = coordinator.handleOnlineEvent(
+                event: legacyUnversionedDupB,
+                currentChapter: { store.currentChapter },
+                chapters: { store.chapters },
+                currentTextOffset: { 0 },
+                isCurrentPageSettledOnCurrentChapter: { true },
+                isBlockedByLocalMode: false,
+                cancelPendingLocalSaves: { store.discardConfirmedProgressForExternalSync() },
+                prepareForNavigation: {},
+                refreshCatalog: { url, title, onCommitted in
+                    await store.refreshCatalogForExternalSync(
+                        preferredChapterURL: url,
+                        preferredChapterTitle: title,
+                        onCatalogCommitted: onCommitted
+                    )
+                },
+                jumpToChapter: { chapter in
+                    jumpCount += 1
+                    return await store.jumpToChapter(chapter)
+                },
+                applyOffsetOnCurrentChapter: { _, _, _ in
+                    appliedCount += 1
+                    return true
+                },
+                isReaderStillActive: { true },
+                onNotifyOnly: {
+                    notifyMessages.append($0)
+                    legacyNotified.fire()
+                },
+                onJumpFailed: { failedMessages.append($0) },
+                onSynced: { syncedMessages.append($0) }
+            )
+            #expect(unversionedAction == .scheduleNavigation)
+            await legacyNotified.wait()
+            #expect(await refreshCounter.count == 1)
+            #expect(notifyMessages == ["第二章 乙", "第二章 乙"])
+            #expect(jumpCount == 0)
+            #expect(appliedCount == 0)
+            #expect(syncedMessages.isEmpty)
+            #expect(failedMessages.isEmpty)
+            #expect(store.currentChapter.id == dupA.id)
+            #expect(store.content?.cleanContent.contains("第一章 甲") == true)
+        }
+
         // 2. 完全相同 ChapterItem.id（sameTitleA / sameTitleB，sourceID/bookUrl/url 全同，仅 index 不同）经真实 ReaderStore 验证：
         //    底层 ReaderStore.jumpToChapter(sameTitleB) 会因 currentChapter.id == sameTitleB.id 直接返回 true 而停留在 index 0，
         //    因此协调器与解析器必须拒绝跳转并仅提示，绝不误报同步成功。
